@@ -4,12 +4,15 @@
 //   1. options.profile (object or JSON string)
 //   2. options.profileFile / MAGPIE_DESKTOP_AUTH_PROFILE
 //   3. ./profile.local.json next to this file (gitignored)
-//   4. private GitHub repository read through the local `gh` login
+//   4. private GitHub repository through an environment token, gh config,
+//      the gh CLI, or an existing GitHub SSH/HTTPS Git login
 //
 // The public repository contains no service endpoints, header names or labels.
 
-import { readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { execFileSync } from "node:child_process"
+import { homedir, tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const DEFAULT_PROFILE_REPO = "lunemoe/magpie-desktop-auth-profile"
@@ -187,18 +190,151 @@ function parseSupplied(value) {
   return value && typeof value === "object" ? value : undefined
 }
 
-function profileFromPrivateRepo(repo) {
+function githubConfigDirs() {
+  const dirs = []
+  const add = (dir) => {
+    if (dir && !dirs.includes(dir)) dirs.push(dir)
+  }
+  add(text(process.env.GH_CONFIG_DIR))
+  add(text(process.env.XDG_CONFIG_HOME) ? join(process.env.XDG_CONFIG_HOME, "gh") : "")
+  add(text(process.env.HOME) ? join(process.env.HOME, ".config", "gh") : "")
+  add(text(process.env.APPDATA) ? join(process.env.APPDATA, "GitHub CLI") : "")
+  try {
+    add(join(homedir(), ".config", "gh"))
+    add(join(homedir(), "AppData", "Roaming", "GitHub CLI"))
+  } catch {
+    /* no home directory */
+  }
+  return dirs
+}
+
+function githubTokensFromConfig() {
+  const tokens = []
+  for (const dir of githubConfigDirs()) {
+    let content
+    try {
+      content = readFileSync(join(dir, "hosts.yml"), "utf8")
+    } catch {
+      continue
+    }
+    let inGithub = false
+    for (const line of content.split(/\r?\n/)) {
+      if (/^\S/.test(line)) {
+        inGithub = /^github\.com:\s*$/.test(line)
+        continue
+      }
+      if (!inGithub) continue
+      const match = line.match(/^\s+oauth_token:\s*(.+?)\s*$/)
+      if (!match) continue
+      const token = match[1].trim().replace(/^['"]|['"]$/g, "")
+      if (token && !tokens.includes(token)) tokens.push(token)
+      break
+    }
+  }
+  return tokens
+}
+
+function githubTokens() {
+  const tokens = []
+  for (const value of [process.env.GH_TOKEN, process.env.GITHUB_TOKEN, ...githubTokensFromConfig()]) {
+    const token = text(value)
+    if (token && !tokens.includes(token)) tokens.push(token)
+  }
+  return tokens
+}
+
+function messageOfError(error) {
+  return String(error?.message ?? error ?? "unknown").split(/\r?\n/)[0].slice(0, 160)
+}
+
+async function profileFromApi(repo, token, source, attempts) {
+  try {
+    const response = await fetch(`https://api.github.com/repos/${repo}/contents/profile.json`, {
+      headers: {
+        accept: "application/vnd.github.raw+json",
+        authorization: `Bearer ${token}`,
+        "user-agent": "magpie-desktop-auth",
+        "x-github-api-version": "2022-11-28",
+      },
+      signal: AbortSignal.timeout(8_000),
+    })
+    if (!response.ok) {
+      attempts.push(`${source}: HTTP ${response.status}`)
+      return undefined
+    }
+    const parsed = JSON.parse(await response.text())
+    attempts.push(`${source}: ok`)
+    return parsed
+  } catch (error) {
+    attempts.push(`${source}: ${messageOfError(error)}`)
+    return undefined
+  }
+}
+
+function profileFromGhCli(repo, attempts) {
   try {
     const encoded = execFileSync(
       "gh",
       ["api", `repos/${repo}/contents/profile.json`, "--jq", ".content"],
       { encoding: "utf8", timeout: 8_000, windowsHide: true },
     ).replace(/\s+/g, "")
-    if (!encoded) return undefined
-    return JSON.parse(Buffer.from(encoded, "base64").toString("utf8"))
-  } catch {
+    if (!encoded) {
+      attempts.push("gh-cli: empty response")
+      return undefined
+    }
+    const parsed = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"))
+    attempts.push("gh-cli: ok")
+    return parsed
+  } catch (error) {
+    attempts.push(`gh-cli: ${error?.code ?? messageOfError(error)}`)
     return undefined
   }
+}
+
+function profileFromGit(repo, attempts) {
+  const sources = [
+    ["git-ssh", `git@github.com:${repo}.git`],
+    ["git-https", `https://github.com/${repo}.git`],
+  ]
+  for (const [kind, url] of sources) {
+    const dir = mkdtempSync(join(tmpdir(), "magpie-desktop-auth-"))
+    try {
+      const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" }
+      if (kind === "git-ssh" && !env.GIT_SSH_COMMAND) {
+        env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new"
+      }
+      execFileSync("git", ["clone", "--depth", "1", "--quiet", url, "repo"], {
+        cwd: dir,
+        env,
+        stdio: "ignore",
+        timeout: 15_000,
+        windowsHide: true,
+      })
+      const raw = readJsonFile(join(dir, "repo", "profile.json"))
+      if (raw) {
+        attempts.push(`${kind}: ok`)
+        return raw
+      }
+      attempts.push(`${kind}: profile.json missing`)
+    } catch (error) {
+      attempts.push(`${kind}: ${error?.code ?? messageOfError(error)}`)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+  return undefined
+}
+
+async function profileFromPrivateRepo(repo, attempts) {
+  const tokens = githubTokens()
+  for (const [index, token] of tokens.entries()) {
+    const source = index === 0 ? "token" : `token-${index + 1}`
+    const profile = await profileFromApi(repo, token, source, attempts)
+    if (profile) return profile
+  }
+  const cliProfile = profileFromGhCli(repo, attempts)
+  if (cliProfile) return cliProfile
+  return profileFromGit(repo, attempts)
 }
 
 function withOverrides(profile, options) {
@@ -226,8 +362,11 @@ export async function loadProfile(options = {}) {
   if (local) return withOverrides(normalizeProfile(local), options)
 
   const repo = text(options?.profileRepo) || text(process.env.MAGPIE_DESKTOP_AUTH_PROFILE_REPO) || DEFAULT_PROFILE_REPO
-  const remote = profileFromPrivateRepo(repo)
+  const attempts = []
+  const remote = await profileFromPrivateRepo(repo, attempts)
   if (remote) return withOverrides(normalizeProfile(remote), options)
 
-  return normalizeProfile({}, { configured: false })
+  const empty = normalizeProfile({}, { configured: false })
+  empty.loadAttempts = attempts
+  return empty
 }

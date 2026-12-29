@@ -14,14 +14,14 @@
   1. 插件选项 `profile`（对象或 JSON 字符串）
   2. 插件选项 `profileFile` 或环境变量 `MAGPIE_DESKTOP_AUTH_PROFILE`
   3. 仓库根目录下的 `profile.local.json`（已加入 `.gitignore`）
-  4. 本机 `gh` 登录可读的私有 GitHub 配置仓库，默认读取 `lunemoe/magpie-desktop-auth-profile` 的 `profile.json`
+  4. 私有 GitHub 配置仓库（默认 `lunemoe/magpie-desktop-auth-profile` 的 `profile.json`）：依次尝试 `GH_TOKEN` / `GITHUB_TOKEN`、`gh` 配置中的 OAuth token 直连 GitHub API、`gh` CLI，以及已有 GitHub SSH / HTTPS Git 凭据的浅克隆
 - `profile.example.json`：不含真实信息的配置示例，可用于自建协议或本地模拟。
 
-如果不需要公开仓库安装，也可以直接把 `profile.local.json` 放在插件目录中。公开仓库安装时，只需本机 `gh` 已登录且能读取私有配置仓库。
+如果不需要公开仓库安装，也可以直接把 `profile.local.json` 放在插件目录中，或用 `profileFile` 指向本地私有配置。公开仓库安装时，插件不依赖 `gh` 位于 Magpie 宿主的 PATH 中，只要能通过令牌、`gh` 配置、`gh` CLI 或 GitHub Git/SSH 凭据之一访问私有配置仓库即可。
 
 ## 安装
 
-前置条件：Magpie，以及已登录并有权读取私有配置仓库的 `gh` CLI。
+前置条件：Magpie，以及本机能访问私有配置仓库的 GitHub 凭据（`GH_TOKEN`/`GITHUB_TOKEN`、`gh` 登录，或已有 GitHub SSH/HTTPS Git 登录）。
 
 ```sh
 magpie plugin add github:lunemoe/magpie-desktop-auth
@@ -47,7 +47,7 @@ magpie provider test desktop-auth
 
 ## 私有协议配置
 
-公开仓库的默认行为是在找不到本地配置时，通过本机 `gh` 读取私有仓库 `lunemoe/magpie-desktop-auth-profile` 中的 `profile.json`。可以用环境变量或插件选项覆盖：
+公开仓库的默认行为是在找不到本地配置时，以多种方式读取私有仓库 `lunemoe/magpie-desktop-auth-profile` 中的 `profile.json`。可以用环境变量或插件选项覆盖：
 
 ```sh
 export MAGPIE_DESKTOP_AUTH_PROFILE_REPO=owner/private-profile-repo
@@ -109,7 +109,7 @@ npm test
 
 **插件已加载，但登录提示未加载协议配置？**
 
-插件没有找到 `profile`、本地配置文件或私有配置仓库。检查 `gh auth status`、`gh api repos/lunemoe/magpie-desktop-auth-profile/contents/profile.json`，或在插件目录创建 `profile.local.json`。
+错误末尾会列出实际加载尝试。常见处理方式：运行 `gh auth status` 并确认 `gh api repos/lunemoe/magpie-desktop-auth-profile/contents/profile.json` 可读；在无 `gh` 的服务器上设置 `GH_TOKEN`；或把配置文件放到服务器并设置 `MAGPIE_DESKTOP_AUTH_PROFILE` / `profileFile`。也确认当前 GitHub 账号或 SSH key 有私有配置仓库权限。
 
 **登录提示设备授权未批准？**
 
@@ -131,7 +131,7 @@ npm test
 
 - `profile.local.json`、`*.local.json` 不应提交；仓库的 `.gitignore` 已排除 `profile.local.json`。
 - 公开仓库不保存令牌、Cookie、私钥或真实协议配置。令牌由 Magpie 的登录存储管理。
-- 请只将私有配置仓库授权给你自己的 `gh` 账号。公开安装依赖本机已有的 `gh` 登录读取私有配置，不会把配置写入公开仓库。
+- 请只将私有配置仓库授权给你自己的 GitHub 凭据。公开安装只读取私有配置，不会把配置写入公开仓库。
 
 ## English
 
@@ -141,7 +141,7 @@ The public repository contains only generic transport and Magpie integration cod
 
 ### Install
 
-Requires Magpie and a `gh` CLI login that can read the private profile repository.
+Requires Magpie and any local GitHub credential that can read the private profile repository: `GH_TOKEN` / `GITHUB_TOKEN`, `gh` auth or config, or an existing GitHub SSH/HTTPS Git login. The loader no longer depends on `gh` being on Magpie host's PATH.
 
 ```sh
 magpie plugin add github:lunemoe/magpie-desktop-auth

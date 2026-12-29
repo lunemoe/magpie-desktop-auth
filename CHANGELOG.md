@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.4.1
+
+- 修复 Magpie 插件宿主只依赖 `gh` 子进程读取私有配置的问题：宿主 PATH 中没有 `gh` 或无法继承其登录态时，之前会静默回退为空配置并导致登录失败。
+- 私有配置现在依次尝试 `GH_TOKEN` / `GITHUB_TOKEN`、`gh` 配置中的 OAuth token 直连 GitHub API、`gh` CLI，以及已有 GitHub SSH / HTTPS Git 凭据的浅克隆。
+- 未加载配置时的错误会列出实际加载尝试，便于区分缺少登录、API 拒绝和私有仓库不可访问。
+- 保留插件选项 `profile` / `profileFile`、环境变量 `MAGPIE_DESKTOP_AUTH_PROFILE` 和本地 `profile.local.json` 作为显式配置来源。
+
 ## 0.4.0
 
 - 改为通用桌面授权桥接插件，移除公开仓库中的所有真实服务名称、域名、请求头、模型名和客户端标识。

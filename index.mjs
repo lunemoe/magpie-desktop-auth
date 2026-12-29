@@ -134,7 +134,10 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
   const auth = profile.auth
   const requireProfile = () => {
     if (!profile.configured) {
-      throw new Error("未加载协议配置：请设置插件选项 profile/profileFile，或提供本地 profile.local.json / 私有配置仓库。")
+      const tried = profile.loadAttempts?.length ? `；加载尝试：${profile.loadAttempts.join("，")}` : ""
+      throw new Error(
+        `未加载协议配置：请设置插件选项 profile/profileFile，或提供本地 profile.local.json / 私有配置仓库（需 GH_TOKEN、gh 登录或可访问私有仓库的 GitHub Git/SSH 凭据）${tried}`,
+      )
     }
   }
   // The service groups a run by the conversation it belongs to; Magpie gives
