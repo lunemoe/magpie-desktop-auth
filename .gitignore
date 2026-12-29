@@ -1,4 +1,3 @@
 node_modules/
 *.tgz
-profile.local.json
 .DS_Store

@@ -1,8 +1,8 @@
 // Desktop authorization bridge for Magpie.
 //
-// Service-specific endpoints, header names, labels and seed models are loaded
-// from a private protocol profile (see profile.mjs). The public repository
-// contains only the generic transport and Magpie integration.
+// Transport endpoints, header names and seed models are defined in
+// protocol.mjs. UI labels stay neutral so the plugin can be installed directly
+// from the public repository without extra setup.
 //
 // Hooks used:
 //   config           the provider and the models every account gets
@@ -16,7 +16,8 @@ import { readFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { arch, cpus, hostname, networkInterfaces, platform, release, totalmem } from "node:os"
 import { join } from "node:path"
-import { loadProfile } from "./profile.mjs"
+import { normalizeProfile } from "./profile.mjs"
+import { DEFAULT_PROTOCOL } from "./protocol.mjs"
 
 const PROVIDER = "desktop-auth"
 const TURN_RENEW_MS = 45_000
@@ -129,17 +130,9 @@ function clockSkewError(body) {
 
 export const DesktopAuthPlugin = async (input = {}, options = {}) => {
   const { client } = input
-  const profile = await loadProfile(options)
+  const profile = normalizeProfile(options?.profile ?? DEFAULT_PROTOCOL)
   const api = profile.api
   const auth = profile.auth
-  const requireProfile = () => {
-    if (!profile.configured) {
-      const tried = profile.loadAttempts?.length ? `；加载尝试：${profile.loadAttempts.join("，")}` : ""
-      throw new Error(
-        `未加载协议配置：请设置插件选项 profile/profileFile，或提供本地 profile.local.json / 私有配置仓库（需 GH_TOKEN、gh 登录或可访问私有仓库的 GitHub Git/SSH 凭据）${tried}`,
-      )
-    }
-  }
   // The service groups a run by the conversation it belongs to; Magpie gives
   // each chat a session id, so one conversation per session.
   const conversations = new Map()
@@ -289,7 +282,6 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
           type: "oauth",
           label: `${profile.serviceName} 账号（浏览器登录，一次）`,
           async authorize() {
-            requireProfile()
             const startedAt = Date.now()
             const device = await requestDeviceCode(profile, dpopNonces)
             const help = profile.helpUrl ? `到 ${profile.helpUrl} ` : ""
@@ -316,7 +308,6 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
           label: `导入当前 ${profile.serviceName} 桌面端账号（退出客户端后会失效）`,
           placeholder: "点一下就行",
           async authorize() {
-            requireProfile()
             try {
               const session = readDesktopSession(profile, auth, dpopNonces)
               if (!session) {
