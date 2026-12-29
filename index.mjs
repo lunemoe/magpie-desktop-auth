@@ -1,0 +1,1754 @@
+// Desktop authorization bridge for Magpie.
+//
+// Service-specific endpoints, header names, labels and seed models are loaded
+// from a private protocol profile (see profile.mjs). The public repository
+// contains only the generic transport and Magpie integration.
+//
+// Hooks used:
+//   config           the provider and the models every account gets
+//   auth.methods     device-code sign-in, and importing an existing session
+//   auth.loader      per-request base URL and fetch (token refresh + DPoP)
+//   auth.refresh     magpie renews before the access token runs out
+//   provider.models  the account's funded models
+
+import { createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { arch, cpus, hostname, networkInterfaces, platform, release, totalmem } from "node:os"
+import { join } from "node:path"
+import { loadProfile } from "./profile.mjs"
+
+const PROVIDER = "desktop-auth"
+const TURN_RENEW_MS = 45_000
+const MAX_ATTEMPTS = 5
+const MAX_BACKOFF_MS = 20_000
+// Keep the queue per account: one busy account must not hold every other
+// signed-in account behind it.
+const RUN_SLOTS = 2
+const USAGE_TIMEOUT_MS = 12_000
+// A promoted allowance can reset on a weekly window.
+const PROMOTION_SPAN_SECONDS = 7 * 24 * 3600
+const REFRESH_TIMEOUT_MS = 8_000
+const CLOCK_SKEW_OFFSETS_MS = [-30_000, -60_000, -90_000, -120_000, 30_000, 60_000, 90_000]
+const SERVER_TIME_TIMEOUT_MS = 3_000
+const SERVER_TIME_TTL_MS = 60_000
+const DPOP_CLOCK_TOLERANCE_MS = 2_000
+let clockSkewMs = 0
+let dpopClock
+let serverTimeCheckedAt = 0
+let serverTimeSync
+const debugEnabled = () => process.env.MAGPIE_DESKTOP_AUTH_DEBUG === "1"
+
+function proofIat(offset = clockSkewMs) {
+  return Math.floor((dpopClock ? dpopNow() : Date.now() + offset) / 1000)
+}
+
+function dpopNow() {
+  return dpopClock
+    ? dpopClock.timestamp + performance.now() - dpopClock.monotonic
+    : Date.now() + clockSkewMs
+}
+
+function setDpopClock(timestamp) {
+  if (!Number.isFinite(timestamp)) return false
+  dpopClock = { timestamp, monotonic: performance.now() }
+  return true
+}
+
+// The service trusts the millisecond timestamp on this header. The Date
+// header is only a rounded fallback; a ten-second clock difference is already
+// enough to reject a DPoP proof.
+function rememberDpopServerTime(response, profile) {
+  const timestamp = response?.headers?.get?.(profile.headers.serverTime)
+  if (response?.redirected || !/^\d{13}$/.test(timestamp ?? "")) return false
+  return setDpopClock(Number(timestamp))
+}
+
+function calibrateDpopClock(response, profile) {
+  if (response?.redirected || rememberDpopServerTime(response, profile)) return true
+  const serverTime = Date.parse(response?.headers?.get?.("date") ?? "")
+  if (!Number.isFinite(serverTime) || Math.abs(serverTime - dpopNow()) <= DPOP_CLOCK_TOLERANCE_MS) {
+    return false
+  }
+  return setDpopClock(serverTime)
+}
+
+async function syncDpopServerTime(profile, { signal, force = false } = {}) {
+  if (!profile.auth || !profile.serverTimePath) return false
+  const now = Date.now()
+  if (!force && serverTimeCheckedAt > 0 && now - serverTimeCheckedAt < SERVER_TIME_TTL_MS) {
+    return dpopClock !== undefined
+  }
+  if (serverTimeSync) return serverTimeSync
+  serverTimeSync = (async () => {
+    const timeout = AbortSignal.timeout(SERVER_TIME_TIMEOUT_MS)
+    try {
+      const response = await fetch(`${profile.auth}${profile.serverTimePath}`, {
+        method: "HEAD",
+        headers: { accept: "application/json", "user-agent": profile.userAgent },
+        signal: combineSignals(signal, timeout),
+        redirect: "error",
+        cache: "no-store",
+      })
+      if (response.ok) {
+        // Only a reachable clock endpoint earns the cache TTL. Caching a
+        // failure would make the next request wait a minute before retrying
+        // calibration, even after the endpoint recovers.
+        serverTimeCheckedAt = Date.now()
+        calibrateDpopClock(response, profile)
+      }
+    } catch {
+      /* The clock fallbacks below still cover a server that hides this route. */
+    } finally {
+      serverTimeSync = undefined
+    }
+    signal?.throwIfAborted()
+    return dpopClock !== undefined
+  })()
+  return serverTimeSync
+}
+
+function nextClockSkew(current) {
+  const index = CLOCK_SKEW_OFFSETS_MS.indexOf(current)
+  return CLOCK_SKEW_OFFSETS_MS[(index + 1) % CLOCK_SKEW_OFFSETS_MS.length]
+}
+
+// A clock_skew answer may carry a precise server time, a rounded Date, both,
+// or neither. Prefer the calibrated clock; otherwise walk every fallback
+// offset, including the positive ones for a machine whose clock is behind.
+function nextClockSkewAfter(response, current, profile) {
+  calibrateDpopClock(response, profile)
+  if (dpopClock) return current
+  const measured = responseSkew(response)
+  return measured !== undefined && measured !== current ? measured : nextClockSkew(current)
+}
+
+function clockSkewError(body) {
+  return body?.dpop_reason === "clock_skew" || /iat is outside the accepted window/i.test(body?.error_description ?? "")
+}
+
+export const DesktopAuthPlugin = async (input = {}, options = {}) => {
+  const { client } = input
+  const profile = await loadProfile(options)
+  const api = profile.api
+  const auth = profile.auth
+  const requireProfile = () => {
+    if (!profile.configured) {
+      throw new Error("未加载协议配置：请设置插件选项 profile/profileFile，或提供本地 profile.local.json / 私有配置仓库。")
+    }
+  }
+  // The service groups a run by the conversation it belongs to; Magpie gives
+  // each chat a session id, so one conversation per session.
+  const conversations = new Map()
+  // The service sends DPoP-Nonce on token and API answers; RFC 9449 requires
+  // the next proof to echo it, scoped to the origin and the DPoP key.
+  const dpopNonces = new Map()
+  // Hold requests per account rather than serializing every account behind one
+  // global gate.
+  const running = new Map()
+  const slotsFor = (account) => {
+    const key = accountSlotKey(account)
+    let slots = running.get(key)
+    if (!slots) {
+      slots = createSlots(RUN_SLOTS)
+      running.set(key, slots)
+    }
+    return slots
+  }
+  // A refresh token the service has already spent, and what it gave back. A save
+  // that failed must not make the next call spend the old token again: that is
+  // what signs an account out when the vendor rotates refresh tokens.
+  const renewed = new Map()
+  const renewing = new Map()
+
+  const rememberRenewal = (spent, tokens) => {
+    if (!spent) return
+    renewed.set(spent, tokens)
+    if (renewed.size > 256) renewed.delete(renewed.keys().next().value)
+  }
+
+  // spendRefresh trades a refresh token once per process: everyone asking for
+  // the same spent token waits for the one exchange, and later callers get
+  // what it gave. Accounts have their own tokens, so they never wait on each
+  // other.
+  const spendRefresh = async (account, signal) => {
+    const spent = refreshOf(account)
+    if (spent === "") return { ok: false, expired: true, error: "没有 refresh token" }
+    const known = renewed.get(spent)
+    if (known) return { ok: true, tokens: known }
+    let pending = renewing.get(spent)
+    if (!pending) {
+      pending = exchangeRefresh(profile, spent, dpopOf(account), signal, dpopNonces)
+        .then((result) => {
+          if (result.ok) rememberRenewal(spent, result.tokens)
+          return result
+        })
+        .finally(() => renewing.delete(spent))
+      renewing.set(spent, pending)
+    }
+    return pending
+  }
+
+  const log = (level, message) => {
+    try {
+      client?.app?.log?.({ body: { service: PROVIDER, level, message } })
+    } catch {
+      /* no host log */
+    }
+  }
+
+  const save = async (body, signal) => {
+    const set = client?.auth?.set
+    if (typeof set !== "function") return false
+    if (signal?.aborted) return false
+    let why
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (signal?.aborted) return false
+      if (attempt) await sleep(100 * attempt)
+      try {
+        const saved = await set.call(client.auth, { path: { id: PROVIDER }, body })
+        if (saved?.error) throw new Error(messageOf(saved.error))
+        return true
+      } catch (error) {
+        why = error
+      }
+    }
+    log("warn", `could not save the renewed sign-in: ${messageOf(why)}`)
+    return false
+  }
+
+  const refreshNow = async (current, signal) => {
+    const result = await spendRefresh(current, signal)
+    if (!result.ok) return { ok: false, expired: result.expired, error: result.error }
+    const next = accountWith(current, result.tokens)
+    // A failed save is not a failed refresh: the new pair is kept in memory
+    // above and saved again on the next call, instead of spending the old
+    // refresh token twice.
+    await save(next, signal)
+    return { ok: true, account: next }
+  }
+
+  // refreshLocked renews one account under magpie's account renewal lock, so
+  // another magpie process renewing the same sign-in is seen and its result
+  // taken instead of spending the same refresh token twice. force is for a 401
+  // on an access token that has not reached its expiry yet: only a token
+  // another caller already replaced counts as fresh then.
+  const refreshLocked = async (account, { force = false, signal } = {}) => {
+    const renewUnderLock = async (stored) => {
+      const current = stored && refreshOf(stored) ? stored : account
+      const access = accessOf(current)
+      const replaced = access !== accessOf(account)
+      if (access && !expiredSoon(current) && (!force || replaced)) {
+        return { ok: true, account: current, reused: true }
+      }
+      return refreshNow(current, signal)
+    }
+
+    const lock = client?.auth?.lock
+    if (typeof lock !== "function") return refreshNow(account, signal)
+
+    let ran = false
+    let result
+    try {
+      await lock.call(client.auth, { path: { id: PROVIDER } }, async (stored) => {
+        ran = true
+        result = await renewUnderLock(stored)
+        return result
+      })
+    } catch (error) {
+      // A lock that failed (couldn't be taken, or the store couldn't be read)
+      // must not fall back to renewing outside it: another host may have
+      // spent this refresh token a moment ago.
+      return { ok: false, error: messageOf(error), aborted: signal?.aborted === true }
+    }
+    // An older magpie answers an unknown method with a stub that never calls
+    // fn; renew without the lock then, as before.
+    return ran && result ? result : refreshNow(account, signal)
+  }
+
+  return {
+    config: async (cfg) => {
+      cfg.provider ??= {}
+      cfg.provider[PROVIDER] ??= {
+        name: profile.configured ? profile.serviceName : "Desktop Auth",
+        npm: "@ai-sdk/anthropic",
+        ...(profile.configured ? { api: `${api}${profile.inferenceBase}` } : {}),
+        models: Object.fromEntries(
+          Object.entries(profile.seedModels).map(([id, m]) => [id, seedModelOf(id, m)]),
+        ),
+      }
+    },
+
+    auth: {
+      provider: PROVIDER,
+      methods: [
+        {
+          type: "oauth",
+          label: `${profile.serviceName} 账号（浏览器登录，一次）`,
+          async authorize() {
+            requireProfile()
+            const startedAt = Date.now()
+            const device = await requestDeviceCode(profile, dpopNonces)
+            const help = profile.helpUrl ? `到 ${profile.helpUrl} ` : ""
+            return {
+              url: device.verification_uri_complete ?? device.verification_uri,
+              instructions: device.user_code
+                ? `打开的页面里批准这台设备，验证码是 ${device.user_code}。页面显示批准成功后这里会自动完成；若提示“未被授权批准”，先用同一账号${help}完成注册/首次设置，再重新登录。`
+                : `在打开的页面里批准这台设备。页面显示批准成功后这里会自动完成；若提示“未被授权批准”，先用同一账号${help}完成注册/首次设置，再重新登录。`,
+              method: "auto",
+              async callback(_code, { signal } = {}) {
+                const granted = await waitForGrant(profile, device, { signal, startedAt, nonces: dpopNonces })
+                if (!granted.ok) return { type: "failed", error: granted.error }
+                return signInResult(await withIdentity(profile, granted.tokens, { signal, nonces: dpopNonces }))
+              },
+            }
+          },
+        },
+        {
+          // An API method whose authorize() does the import: magpie keeps the
+          // access token as the key, and the rest of the pair beside it, so no
+          // browser step is involved.
+          type: "api",
+          keyless: true,
+          label: `导入当前 ${profile.serviceName} 桌面端账号（退出客户端后会失效）`,
+          placeholder: "点一下就行",
+          async authorize() {
+            requireProfile()
+            try {
+              const session = readDesktopSession(profile, auth, dpopNonces)
+              if (!session) {
+                return {
+                  type: "failed",
+                  error:
+                    `没找到 ${profile.serviceName} 桌面端的登录（仅在支持导入的平台且桌面端登录过一次后可用）。用上面那个浏览器登录就行。`,
+                }
+              }
+              const tokens = await exchangeRefresh(profile, session.refreshToken, session.dpopPrivateJwk, undefined, dpopNonces)
+              if (!tokens.ok) return { type: "failed", error: tokens.error }
+              const identified = await withIdentity(profile, tokens.tokens, { nonces: dpopNonces })
+              return {
+                type: "success",
+                key: identified.access,
+                metadata: {
+                  refresh: identified.refresh || session.refreshToken,
+                  expires: identified.expires,
+                  dpop: session.dpopPrivateJwk,
+                  ...(identified.accountId ? { accountId: identified.accountId } : {}),
+                },
+              }
+            } catch (error) {
+              return { type: "failed", error: messageOf(error) }
+            }
+          },
+        },
+      ],
+
+      async refresh(account) {
+        // magpie already holds this account's renewal lock when it calls this
+        // hook, so only the in-process single flight is needed here.
+        const result = await spendRefresh(account)
+        if (!result.ok) {
+          if (result.expired) throw Object.assign(new Error(`${profile.serviceName} 让重新登录`), { signIn: "expired" })
+          throw new Error(result.error)
+        }
+        return {
+          access: result.tokens.access,
+          refresh: result.tokens.refresh || refreshOf(account),
+          expires: result.tokens.expires,
+          dpop: result.tokens.dpop,
+          ...(account?.accountId ? { accountId: account.accountId } : {}),
+          ...(account?.email ? { email: account.email } : {}),
+        }
+      },
+
+      // What is left of the account's allowance, as the desktop's Usage page
+      // reads it. The workspace-wide daily allowance and the promoted model's
+      // own allowance are separate requests; a missing promotion must not hide
+      // the daily window.
+      async usage(getAuth, _provider, options = {}) {
+        const { signal } = options
+        const budget = AbortSignal.timeout(USAGE_TIMEOUT_MS)
+        const deadline = combineSignals(signal, budget)
+        let account = await getAuth()
+        if (!accessOf(account)) return { windows: [] }
+        if (expiredSoon(account)) {
+          const refreshed = await refreshLocked(account, { signal: deadline })
+          if (refreshed.ok) account = refreshed.account
+        }
+        // One JSON read with the account's own 401 path: renew once, retry once.
+        const read = async (path, timeout) => {
+          const url = `${api}${path}`
+          try {
+            return { body: await getJson(profile, account, url, combineSignals(signal, timeout), dpopNonces) }
+          } catch (error) {
+            if (error?.status !== 401) return { error }
+            const refreshed = await refreshLocked(account, { force: true, signal: combineSignals(signal, timeout) })
+            if (!refreshed.ok) return { error }
+            account = refreshed.account
+            try {
+              return { body: await getJson(profile, account, url, combineSignals(signal, timeout), dpopNonces) }
+            } catch (retryError) {
+              return { error: retryError }
+            }
+          }
+        }
+        try {
+          // The two pools are separate requests; ask for them together so the
+          // Usage page pays for one round trip, not two.
+          const [daily, funded] = await Promise.all([
+            read(profile.usagePath, budget),
+            read(profile.fundedModelsPath, AbortSignal.timeout(USAGE_TIMEOUT_MS)),
+          ])
+          if (daily.error) throw daily.error
+          const today = daily.body?.usage?.today
+          if (!today || typeof today.usedRatio !== "number") return { windows: [] }
+          const windows = [
+            {
+              name: profile.usage.dailyName,
+              used: Math.round(today.usedRatio * 1000) / 10,
+              resetsAt: typeof today.resetsAt === "string" ? today.resetsAt : undefined,
+              span: 24 * 3600,
+            },
+          ]
+          // A missing promotion must not take the daily window down with it:
+          // the failed second request costs the extra row, nothing else.
+          const promotion = funded.body?.promotion
+          if (promotion && typeof promotion.usedRatio === "number") {
+            windows.push({
+              name: `${promotion.label ?? promotion.model ?? profile.usage.promotionFallback} ${profile.usage.promotionSuffix}`,
+              used: Math.round(promotion.usedRatio * 1000) / 10,
+              resetsAt: typeof promotion.resetsAt === "string" ? promotion.resetsAt : undefined,
+              span: PROMOTION_SPAN_SECONDS,
+            })
+          } else if (funded.error) {
+            log("warn", `usage: promotion ${messageOf(funded.error)}`)
+          }
+          const user = account?.accountId ?? account?.metadata?.accountId ?? account?.email ?? account?.metadata?.email
+          return { ...(typeof user === "string" && user ? { user } : {}), windows }
+        } catch (error) {
+          if (signal?.aborted || budget.aborted || error?.name === "AbortError") {
+            return { windows: [], error: "额度查询超时" }
+          }
+          log("warn", `usage: ${messageOf(error)}`)
+          return { error: messageOf(error), windows: [] }
+        }
+      },
+
+      async loader(getAuth) {
+        return {
+          baseURL: `${api}${profile.inferenceBase}`,
+          fetch: async (request, init) => {
+            let account = await getAuth()
+            const conversation = conversationOf(init?.headers, profile)
+            for (let attempt = 0; ; attempt += 1) {
+              const rawRelease = await slotsFor(account).acquire()
+              let released = false
+              const release = () => {
+                if (released) return
+                released = true
+                rawRelease()
+              }
+              let response
+              try {
+                response = await send({ profile, account, request, init, conversation, log, onDone: release, nonces: dpopNonces })
+              } catch (error) {
+                release()
+                throw error
+              }
+              if (response.status !== 401 || attempt > 0) return response
+              const refreshed = await refreshLocked(account, { force: true })
+              if (!refreshed.ok) return response
+              account = refreshed.account
+              await discard(response)
+              // The refused attempt's slot is already back (send releases it
+              // for a non-2xx answer); the retry takes a fresh one for the
+              // account whose token was just renewed.
+            }
+          },
+        }
+      },
+    },
+
+    provider: {
+      id: PROVIDER,
+      async models(provider, { auth: account } = {}) {
+        if (!accessOf(account)) return provider.models
+        try {
+          if (expiredSoon(account)) {
+            const refreshed = await refreshLocked(account, { signal: options?.signal })
+            if (refreshed.ok) account = refreshed.account
+          }
+          let body
+          try {
+            body = await getJson(profile, account, `${api}${profile.fundedModelsPath}`, undefined, dpopNonces)
+          } catch (error) {
+            if (error?.status !== 401) throw error
+            const refreshed = await refreshLocked(account, { force: true, signal: options?.signal })
+            if (!refreshed.ok) throw error
+            account = refreshed.account
+            body = await getJson(profile, account, `${api}${profile.fundedModelsPath}`, undefined, dpopNonces)
+          }
+          const listed = Array.isArray(body?.models) ? body.models : []
+          if (listed.length === 0) return provider.models
+
+          // The account's own list, then seed models funded everywhere else:
+          // they stay listed with their region note when a seed provides one.
+          const models = {}
+          for (const [id, seed] of Object.entries(profile.seedModels)) models[id] = seedModelOf(id, seed)
+          for (const entry of listed) {
+            if (typeof entry?.id !== "string" || entry.id.trim() === "") continue
+            const id = entry.id.trim()
+            const seed = profile.seedModels[id] ?? {}
+            models[id] = {
+              ...seedModelOf(id, seed),
+              name: typeof entry.label === "string" && entry.label !== "" ? entry.label : (seed.name ?? id),
+            }
+          }
+          return models
+        } catch (error) {
+          log("warn", `funded models: ${messageOf(error)}`)
+          return provider.models
+        }
+      },
+    },
+
+    // The service reads the conversation off the request; Magpie's session id
+    // is the stable thing to key it by.
+    "chat.headers": async (incoming, out) => {
+      if (incoming?.model?.providerID !== PROVIDER) return
+      const id = String(incoming.sessionID ?? "")
+      if (id === "") return
+      let conversation = conversations.get(id)
+      if (!conversation) {
+        conversation = { id: newConversationId(profile), createdAt: Date.now() }
+        conversations.set(id, conversation)
+        if (conversations.size > 256) conversations.delete(conversations.keys().next().value)
+      }
+      out.headers[profile.headers.conversation] = conversation.id
+      out.headers[profile.headers.conversationCreatedAt] = String(conversation.createdAt)
+    },
+  }
+}
+
+export default { id: PROVIDER, server: DesktopAuthPlugin }
+
+export const _internal = {
+  dpopProof,
+  machineIdentity,
+  signInResult,
+  readDesktopSession,
+}
+
+/* ------------------------------------------------------------------ */
+/* sign-in                                                             */
+/* ------------------------------------------------------------------ */
+
+async function requestDeviceCode(profile, nonces) {
+  const url = `${profile.auth}${profile.deviceCodePath}`
+  const privateJwk = await newDpopKey()
+  await syncDpopServerTime(profile)
+  // clientHeaders() can warm a hardware-backed identity for the first time,
+  // which takes seconds on some Windows machines. Build it before signing so
+  // the DPoP iat is generated immediately before the request is sent.
+  const baseHeaders = {
+    "content-type": "application/json",
+    accept: "application/json",
+    ...clientHeaders(profile),
+  }
+  let res
+  let body
+  let skewOffset = clockSkewMs
+  let nonceRetries = 0
+  let skewRetries = 0
+  for (;;) {
+    const headers = { ...baseHeaders }
+    headers.dpop = await dpopProof(privateJwk, "POST", url, undefined, nonceOf(url, privateJwk, nonces), skewOffset)
+    res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ client_id: profile.clientId, resource: profile.api, scope: profile.scope }),
+      signal: AbortSignal.timeout(20_000),
+    })
+    rememberNonce(url, privateJwk, res, nonces)
+    rememberDpopServerTime(res, profile)
+    body = await res.json().catch(() => undefined)
+    if (res.ok && body?.device_code) {
+      if (!dpopClock) clockSkewMs = skewOffset
+      return { ...body, privateJwk }
+    }
+    if (clockSkewError(body)) {
+      if (skewRetries >= CLOCK_SKEW_OFFSETS_MS.length) break
+      skewOffset = nextClockSkewAfter(res, skewOffset, profile)
+      skewRetries += 1
+      continue
+    }
+    if (nonceRetries < 2 && nonceError(res, body)) {
+      nonceRetries += 1
+      continue
+    }
+    break
+  }
+  if (!res.ok || !body?.device_code) throw new Error(authErrorMessage(profile, res, body))
+  return { ...body, privateJwk }
+}
+
+function deviceGrantError(profile) {
+  const help = profile.helpUrl ? ` ${profile.helpUrl}` : ""
+  return (
+    "网页端没有批准这次设备登录（invalid_grant）。如果页面显示“您未被授权批准此设备授权”，" +
+    `说明当前 ${profile.serviceName} 账号没有设备授权资格（常见于还没完成注册/首次设置，或账号受限），` +
+    `不是本地时钟或隐私选项的问题。请先用同一账号打开${help || "服务网页"}完成注册/设置，` +
+    `再运行 magpie plugin login ${PROVIDER} 获取新的验证码；仍失败请换账号或联系服务提供方。`
+  )
+}
+
+function authErrorMessage(profile, response, body) {
+  const help = profile.helpUrl || "服务网页"
+  const name = profile.serviceName
+  const code = typeof body?.error === "string"
+    ? body.error
+    : typeof body?.code === "string"
+      ? body.code
+      : ""
+  const known = {
+    registered_account_required:
+      `这个登录还没有对应的 ${name} 账号。请先打开 ${help} 完成注册和首次设置，再重新登录。`,
+    SIGN_IN_REQUIRED:
+      `这个登录还没有对应的 ${name} 账号。请先打开 ${help} 完成注册和首次设置，再重新登录。`,
+    device_verification_required:
+      `${name} 无法验证这台设备。请确认系统时间已自动同步，再重新登录；如果网页端要求设备验证，也需要在网页里完成。`,
+    account_blocked:
+      `这个 ${name} 账号当前被限制使用，请联系服务提供方支持；插件无法绕过账号限制。`,
+    vpn_blocked:
+      `${name} 拒绝了当前 VPN/代理网络。请关闭 VPN 或更换网络后重试。`,
+    invalid_dpop_proof:
+      `${name} 无法验证 DPoP 请求。请检查系统时间是否自动同步，然后重新登录。`,
+    invalid_grant: deviceGrantError(profile),
+    access_denied: "你在浏览器里拒绝了这次登录。",
+    expired_token: "登录码过期了，重新点一次登录。",
+  }
+  if (known[code]) return known[code]
+  return `${name} 没给登录结果（HTTP ${response?.status ?? "?"}${code ? `, ${code}` : ""}）`
+}
+
+async function waitForGrant(profile, device, { signal, startedAt, nonces, privateJwk = device.privateJwk } = {}) {
+  privateJwk ??= await newDpopKey()
+  await syncDpopServerTime(profile, { signal })
+  const deadline = Date.now() + Math.min(device.expires_in ?? 900, 900) * 1000
+  let interval = Math.max(2, device.interval ?? 5) * 1000
+  const url = `${profile.auth}${profile.tokenPath}`
+  const baseHeaders = {
+    "content-type": "application/x-www-form-urlencoded",
+    ...clientHeaders(profile),
+  }
+  let skewOffset = clockSkewMs
+  let retriedAfterTimeSync = false
+
+  while (Date.now() < deadline) {
+    try {
+      await sleep(interval, signal)
+    } catch {
+      return { ok: false, error: "登录被取消了" }
+    }
+    if (signal?.aborted) return { ok: false, error: "登录被取消了" }
+    const form = new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      device_code: device.device_code,
+      client_id: profile.clientId,
+    })
+    let code = ""
+    let res
+    for (let attempt = 0; ; attempt += 1) {
+      const headers = { ...baseHeaders }
+      headers.dpop = await dpopProof(privateJwk, "POST", url, undefined, nonceOf(url, privateJwk, nonces), skewOffset)
+      res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: form,
+        signal: combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS + 12_000)),
+      })
+      rememberNonce(url, privateJwk, res, nonces)
+      rememberDpopServerTime(res, profile)
+      const body = await res.json().catch(() => undefined)
+      if (clockSkewError(body)) {
+        await discard(res)
+        if (attempt >= CLOCK_SKEW_OFFSETS_MS.length) {
+          return { ok: false, error: `本机时间与 ${profile.serviceName} 服务器不同步，请校准系统时间后重试。` }
+        }
+        skewOffset = nextClockSkewAfter(res, skewOffset, profile)
+        continue
+      }
+      code = typeof body?.error === "string" ? body.error : ""
+      if (code === "authorization_pending") break
+      if (code === "slow_down") {
+        interval += 5000
+        break
+      }
+      if (code === "access_denied") return { ok: false, error: "你在浏览器里拒绝了这次登录。" }
+      if (code === "expired_token") return { ok: false, error: "登录码过期了，重新点一次登录。" }
+      if (res.ok && body?.access_token) {
+        if (!dpopClock) clockSkewMs = skewOffset
+        return { ok: true, tokens: tokensOf(body, privateJwk) }
+      }
+      if (attempt < 2 && nonceError(res, body)) continue
+      if (code === "invalid_grant") {
+        if (!retriedAfterTimeSync && !dpopClock) {
+          retriedAfterTimeSync = true
+          await syncDpopServerTime(profile, { signal, force: true })
+          if (dpopClock) continue
+        }
+        return { ok: false, error: deviceGrantError(profile) }
+      }
+      return { ok: false, error: authErrorMessage(profile, res, body) }
+    }
+  }
+  return { ok: false, error: "等浏览器确认超时了，重新点一次登录。" }
+}
+
+async function exchangeRefresh(profile, refreshToken, privateJwk, signal, nonces) {
+  if (typeof refreshToken !== "string" || refreshToken === "") {
+    return { ok: false, expired: true, error: "没有 refresh token" }
+  }
+  if (!privateJwk?.d) return { ok: false, expired: true, error: "没有 DPoP 私钥" }
+  try {
+    const url = `${profile.auth}${profile.tokenPath}`
+    await syncDpopServerTime(profile, { signal })
+    const form = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: profile.clientId,
+    })
+    const baseHeaders = {
+      "content-type": "application/x-www-form-urlencoded",
+      ...clientHeaders(profile),
+    }
+    const deadline = combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS))
+    let skewOffset = clockSkewMs
+    let triedDateSkew = false
+    let res
+    for (let attempt = 0; ; attempt += 1) {
+      const headers = { ...baseHeaders }
+      headers.dpop = await dpopProof(privateJwk, "POST", url, undefined, nonceOf(url, privateJwk, nonces), skewOffset)
+      res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: form,
+        signal: deadline,
+      })
+      rememberNonce(url, privateJwk, res, nonces)
+      rememberDpopServerTime(res, profile)
+      const body = await res.json().catch(() => undefined)
+      if (clockSkewError(body)) {
+        await discard(res)
+        if (attempt < CLOCK_SKEW_OFFSETS_MS.length) {
+          skewOffset = nextClockSkewAfter(res, skewOffset, profile)
+          continue
+        }
+        return { ok: false, expired: false, error: `本机时间与 ${profile.serviceName} 服务器不同步，请校准系统时间后重试。` }
+      }
+      if ([400, 401].includes(res.status) && nonceError(res, body) && attempt < 2) continue
+      if (body?.error === "invalid_grant" && !triedDateSkew) {
+        if (!dpopClock) {
+          await syncDpopServerTime(profile, { signal, force: true })
+          triedDateSkew = true
+          if (dpopClock) continue
+        }
+      }
+      if (!res.ok || !body?.access_token) {
+        const expired = res.status === 400 || res.status === 401
+        const code = typeof body?.error === "string" ? body.error : `HTTP ${res.status}`
+        if (debugEnabled()) console.log(`[${PROVIDER}] token exchange HTTP ${res.status}, ${code}`)
+        return { ok: false, expired, error: `${profile.serviceName} 登录过期了（${code}）` }
+      }
+      if (!dpopClock) clockSkewMs = skewOffset
+      return { ok: true, tokens: tokensOf(body, privateJwk) }
+    }
+  } catch (error) {
+    return { ok: false, expired: false, error: messageOf(error) }
+  }
+}
+function tokensOf(body, privateJwk) {
+  const expires = body.expires_at
+    ? body.expires_at * 1000
+    : Date.now() + (Number(body.expires_in ?? 3600) || 3600) * 1000
+  return {
+    access: body.access_token,
+    refresh: typeof body.refresh_token === "string" ? body.refresh_token : "",
+    expires,
+    dpop: privateJwk,
+    accountId: accountOf(body.id_token) ?? undefined,
+  }
+}
+
+function signInResult(tokens, privateJwk) {
+  return {
+    type: "success",
+    access: tokens.access,
+    refresh: tokens.refresh,
+    expires: tokens.expires,
+    dpop: privateJwk ?? tokens.dpop,
+    ...(tokens.accountId ? { accountId: tokens.accountId } : {}),
+    ...(tokens.email ? { email: tokens.email } : {}),
+  }
+}
+
+async function withIdentity(profile, tokens, { signal, nonces } = {}) {
+  if (tokens.accountId && tokens.email) return tokens
+  if (!tokens.access || !tokens.dpop?.d) return tokens
+  try {
+    const body = await getJson(
+      profile,
+      { access: tokens.access, dpop: tokens.dpop },
+      `${profile.api}${profile.sessionPath}`,
+      signal,
+      nonces,
+    )
+    const user = body?.user
+    const accountId = typeof user?.id === "string" && user.id ? user.id : undefined
+    const email = typeof user?.email === "string" && user.email ? user.email : undefined
+    if (!accountId && !email) return tokens
+    return {
+      ...tokens,
+      ...(accountId ? { accountId } : {}),
+      ...(email ? { email } : {}),
+    }
+  } catch {
+    return tokens
+  }
+}
+
+// The account's own name, from the ID token's claims (no verification needed:
+// it only labels the account in magpie's list).
+function accountOf(idToken) {
+  if (typeof idToken !== "string") return undefined
+  const [, payload] = idToken.split(".")
+  if (!payload) return undefined
+  try {
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))
+    return (
+      (typeof claims.email === "string" && claims.email) ||
+      (typeof claims.preferred_username === "string" && claims.preferred_username) ||
+      (typeof claims.name === "string" && claims.name) ||
+      undefined
+    )
+  } catch {
+    return undefined
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* requests                                                            */
+/* ------------------------------------------------------------------ */
+
+// One request, the way the desktop app sends it: every header it sends, an
+// account turn so the run holds one of the account's slots, and that turn
+// released when the reply is over. A turn that is never released is what
+// turns into `429 All runs are busy`.
+async function send({ profile, account, request, init, conversation, log, onDone, nonces }) {
+  let last
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    last = await sendOnce({ profile, account, request, init, conversation, onDone, nonces })
+    if (!retryable(last)) return last
+    if (attempt === MAX_ATTEMPTS) return last
+    const waitMs = await retryDelay(last, attempt)
+    log?.("info", `HTTP ${last.status}, retrying in ${Math.round(waitMs)}ms`)
+    await discard(last)
+    await sleep(waitMs, init?.signal)
+  }
+  return last
+}
+
+async function sendOnce({ profile, account, request, init, conversation, onDone, nonces }) {
+  const url = typeof request === "string" ? request : (request?.url ?? String(request))
+  const turn = randomUUID()
+  const headers = new Headers(init?.headers)
+  headers.delete("authorization")
+  headers.delete("x-api-key")
+  headers.delete("host")
+  headers.delete("content-length")
+  const access = accessOf(account)
+  const profileHeaders = profile.headers
+  const flags = profile.flags
+  for (const [k, v] of Object.entries(clientHeaders(profile))) headers.set(k, v)
+  headers.set(profileHeaders.machineIdentity, machineIdentity(profile))
+  headers.set(profileHeaders.surface, flags.surface)
+  headers.set(profileHeaders.conversation, conversation.id)
+  headers.set(profileHeaders.conversationCreatedAt, String(conversation.createdAt))
+  // One turn per run, as the desktop's engine makes it.
+  headers.set(profileHeaders.accountTurn, turn)
+  // The server expects the bare resumable flag and these progress headers,
+  // but rejects the resume-id/protocol/created-at payload headers.
+  headers.set("accept-encoding", "identity")
+  headers.set(profileHeaders.inferenceProgress, flags.inferenceProgress)
+  headers.set(profileHeaders.attention, flags.attention)
+  headers.set(profileHeaders.resumable, flags.resumable)
+  headers.set(profileHeaders.emberFallback, flags.emberFallback)
+  headers.set(profileHeaders.emberTurnId, `${profile.turnIdPrefix}${randomUUID()}`)
+
+  const privateJwk = dpopOf(account)
+  const sign = async () => {
+    headers.set("authorization", `DPoP ${access}`)
+    headers.set("dpop", await dpopProof(privateJwk, "POST", url, access, nonceOf(url, privateJwk, nonces)))
+  }
+  await sign()
+
+  let response
+  try {
+    response = await fetch(url, { ...init, headers })
+    rememberNonce(url, privateJwk, response, nonces)
+    rememberDpopServerTime(response, profile)
+    if (response.status === 401) calibrateDpopClock(response, profile)
+    if (await nonceChallenge(response)) {
+      await discard(response)
+      await sign()
+      response = await fetch(url, { ...init, headers })
+      rememberNonce(url, privateJwk, response, nonces)
+      rememberDpopServerTime(response, profile)
+      if (response.status === 401) calibrateDpopClock(response, profile)
+    }
+  } catch (error) {
+    await releaseTurn(profile, account, turn)
+    throw error
+  }
+  if (!response.ok) {
+    await releaseTurn(profile, account, turn)
+    if (debugEnabled()) {
+      console.log(
+        JSON.stringify({
+          debug: "request failed",
+          status: response.status,
+          requestId: response.headers.get(profileHeaders.requestId),
+          accessLength: accessOf(account).length,
+          hasDpop: Boolean(dpopOf(account)?.d),
+          hasTurn: Boolean(headers.get(profileHeaders.accountTurn)),
+          hasInstallation: Boolean(headers.get(profileHeaders.installation)),
+          hasIdentity: Boolean(headers.get(profileHeaders.machineIdentity)),
+          conversation: headers.get(profileHeaders.conversation),
+          sentDpopLength: (headers.get("dpop") ?? "").length,
+          authorizationHead: (headers.get("authorization") ?? "").slice(0, 12),
+          body: (await response.clone().text().catch(() => "")).slice(0, 200),
+        }),
+      )
+    }
+    onDone?.()
+    return response
+  }
+  return unwrapEnvelope(await holdTurn({ profile, response, account, turn, onDone }), profile)
+}
+
+// 2026-12-28 rc.2043: a run that asked for inference progress answers with its
+// own framing instead of the reply. JSON lines first — `{"queued":...}` while
+// the run waits, then one `{"status":N,"headers":[[k,v],...]}` line naming the
+// reply it settled on — and only after that line the reply's own bytes. Read
+// up to that line, then hand the rest through as the response the caller asked
+// for. A reply that never names a status is the framing failing, not an answer.
+async function unwrapEnvelope(response, profile) {
+  const type = response.headers.get("content-type") ?? ""
+  if (!type.includes("inference-progress") || !response.body) return response
+  const reader = response.body.getReader()
+  let buffer = new Uint8Array(0)
+  let head
+  while (!head) {
+    const { done, value } = await reader.read()
+    if (done) break
+    const merged = new Uint8Array(buffer.length + value.length)
+    merged.set(buffer)
+    merged.set(value, buffer.length)
+    buffer = merged
+    let at
+    while ((at = buffer.indexOf(10)) >= 0) {
+      // Split on bytes, not decoded text: the reply after the status line may
+      // begin with a multi-byte character that shares the same network chunk.
+      const line = new TextDecoder().decode(buffer.subarray(0, at)).trim()
+      buffer = buffer.slice(at + 1)
+      if (line === "") continue
+      let parsed
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (typeof parsed?.status === "number") {
+        head = parsed
+        break
+      }
+    }
+  }
+  if (!head) {
+    await reader.cancel().catch(() => {})
+    throw new Error(`${profile.serviceName} 没有给出这次推理的结果状态`)
+  }
+  const tail = buffer
+  const rest = new ReadableStream({
+    start(controller) {
+      if (tail.byteLength !== 0) controller.enqueue(tail)
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read()
+      if (done) controller.close()
+      else controller.enqueue(value)
+    },
+    cancel(reason) {
+      return reader.cancel(reason)
+    },
+  })
+  return new Response(rest, { status: head.status, headers: new Headers(head.headers ?? []) })
+}
+
+// A live turn is renewed while the reply runs and released when it ends, so
+// the slot goes back either way — a finished reply, a cancelled one, a stream
+// that died.
+function holdTurn({ profile, response, account, turn, onDone }) {
+  if (!response.body) {
+    void releaseTurn(profile, account, turn)
+    onDone?.()
+    return response
+  }
+  const timer = setInterval(() => void renewTurn(profile, account, turn), TURN_RENEW_MS)
+  timer.unref?.()
+  let done = false
+  const finish = () => {
+    if (done) return
+    done = true
+    clearInterval(timer)
+    // The slot goes back only after the service has been told this run ended:
+    // it counts the run until then, so a request that starts on the
+    // freed slot too early meets `429 All runs are busy`.
+    void releaseTurn(profile, account, turn).finally(() => onDone?.())
+  }
+  const body = response.body.pipeThrough(
+    new TransformStream({
+      flush() {
+        finish()
+      },
+      cancel() {
+        finish()
+      },
+      abort() {
+        finish()
+      },
+    }),
+  )
+  return new Response(body, { status: response.status, headers: response.headers })
+}
+
+async function renewTurn(profile, account, turn) {
+  await turnCall(profile, account, turn, "renew")
+}
+
+async function releaseTurn(profile, account, turn) {
+  await turnCall(profile, account, turn, "release")
+}
+
+async function turnCall(profile, account, turn, action) {
+  try {
+    const url = `${profile.api}${profile.turnPath}`
+    const access = accessOf(account)
+    const headers = {
+      "content-type": "application/json",
+      authorization: `DPoP ${access}`,
+      ...clientHeaders(profile),
+      [profile.headers.surface]: profile.flags.surface,
+      [profile.headers.machineIdentity]: machineIdentity(profile),
+    }
+    headers.dpop = await dpopProof(dpopOf(account), "POST", url, access)
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ turn, action }),
+      signal: AbortSignal.timeout(5_000),
+    })
+    rememberDpopServerTime(res, profile)
+    await res.body?.cancel?.()
+  } catch {
+    /* a turn that cannot be released expires on its own */
+  }
+}
+
+// 429 (the account is at its concurrency limit) and 5xx are the two the
+// desktop retries itself; a 4xx that names the request is the vendor's answer.
+function retryable(response) {
+  return response.status === 429 || response.status >= 500
+}
+
+async function retryDelay(response, attempt) {
+  const advised = Number(response.headers.get("retry-after"))
+  if (Number.isFinite(advised) && advised > 0) return Math.min(advised * 1000, MAX_BACKOFF_MS)
+  // The service can put its hint in the body: {"retry_after_seconds": n}.
+  try {
+    const body = await response.clone().json()
+    const hinted = Number(body?.retry_after_seconds ?? body?.error?.retry_after_seconds)
+    if (Number.isFinite(hinted) && hinted > 0) return Math.min(hinted * 1000, MAX_BACKOFF_MS)
+  } catch {
+    /* no body to read */
+  }
+  // The desktop's own pause between a failed turn renewal and the next try.
+  return Math.min(2_500 + Math.random() * 3_500 + attempt * 1_500, MAX_BACKOFF_MS)
+}
+
+async function discard(response) {
+  try {
+    await response.body?.cancel?.()
+  } catch {
+    /* already consumed */
+  }
+}
+
+function clientHeaders(profile) {
+  const headers = profile.headers
+  return {
+    "user-agent": profile.userAgent,
+    [headers.version]: profile.clientVersion,
+    [headers.platform]: platform(),
+    [headers.architecture]: arch(),
+    [headers.deviceLabel]: deviceLabel(profile),
+    [headers.timezone]: timeZone(),
+    [headers.installation]: installationId(profile),
+  }
+}
+
+// The service reads the conversation off the request headers; Magpie's
+// chat.headers hook puts them there. Without one (a direct call), each request
+// gets its own conversation.
+function conversationOf(headers, profile) {
+  const get = (name) => {
+    try {
+      return headers instanceof Headers ? headers.get(name) : headers?.[name]
+    } catch {
+      return undefined
+    }
+  }
+  const id = get(profile.headers.conversation) ?? ""
+  const createdAt = Number(get(profile.headers.conversationCreatedAt))
+  if (typeof id === "string" && id !== "" && Number.isFinite(createdAt) && createdAt > 0) {
+    return { id: conversationShape(id, profile), createdAt }
+  }
+  return { id: newConversationId(profile), createdAt: Date.now() }
+}
+
+// Keep a caller-supplied conversation id only when it has the profile's shape.
+function conversationShape(id, profile) {
+  const escaped = profile.conversationPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  if (new RegExp(`^${escaped}[0-9a-f]{32}$`).test(id)) return id
+  return newConversationId(profile)
+}
+
+function newConversationId(profile) {
+  return `${profile.conversationPrefix}${randomUUID().replace(/-/g, "")}`
+}
+
+function seedModelOf(id, seed) {
+  return {
+    id,
+    name: seed?.name ?? id,
+    limit: { context: seed?.context ?? 200000, output: seed?.output ?? 32768 },
+    tool_call: true,
+    modalities: { input: ["text", "image"] },
+    free: true,
+    ...(seed?.tag ? { tag: seed.tag } : {}),
+  }
+}
+
+// A small gate: at most `limit` of its callers run at once, the rest wait in
+// arrival order. `acquire()` resolves with the release, which must be called
+// exactly once — by a stream's end, or by an error on the way.
+function createSlots(limit) {
+  let active = 0
+  const waiting = []
+  const next = () => {
+    if (active >= limit || waiting.length === 0) return
+    active += 1
+    const resolve = waiting.shift()
+    resolve(() => {
+      active -= 1
+      next()
+    })
+  }
+  return {
+    acquire() {
+      if (active < limit) {
+        active += 1
+        return Promise.resolve(() => {
+          active -= 1
+          next()
+        })
+      }
+      return new Promise((resolve) => {
+        waiting.push(resolve)
+      })
+    },
+    get active() {
+      return active
+    },
+    get queued() {
+      return waiting.length
+    },
+  }
+}
+
+function deviceLabel(profile) {
+  const labels = profile.deviceLabels
+  if (platform() === "darwin") return labels.darwin
+  if (platform() === "win32") return labels.win32
+  if (platform() === "linux") return labels.linux
+  return profile.deviceLabel
+}
+
+function timeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC"
+  } catch {
+    return "UTC"
+  }
+}
+
+// The app keeps its installation id in a file it writes on first run; without
+// one, a stable id derived from the machine keeps the same value every run.
+let cachedInstallation
+let cachedInstallationKey
+function installationId(profile) {
+  const settings = profile.installation
+  const cacheKey = `${settings.dir}\0${settings.file}\0${settings.prefix}\0${settings.pattern}\0${settings.salt}`
+  if (cachedInstallation && cachedInstallationKey === cacheKey) return cachedInstallation
+  try {
+    const file = join(process.env.APPDATA ?? "", settings.dir, settings.file)
+    const saved = JSON.parse(readFileSync(file, "utf8"))?.installationId
+    if (typeof saved === "string" && new RegExp(settings.pattern).test(saved)) {
+      cachedInstallation = saved
+      cachedInstallationKey = cacheKey
+      return cachedInstallation
+    }
+  } catch {
+    /* no app installed */
+  }
+  cachedInstallation = `${settings.prefix}${createHash("sha256").update(`${settings.salt}${machineIdentity(profile)}`).digest("hex")}`
+  cachedInstallationKey = cacheKey
+  return cachedInstallation
+}
+
+async function getJson(profile, account, url, signal, nonces) {
+  const access = accessOf(account)
+  const privateJwk = dpopOf(account)
+  const profileHeaders = profile.headers
+  const headers = {
+    authorization: `DPoP ${access}`,
+    accept: "application/json",
+    ...clientHeaders(profile),
+    [profileHeaders.machineIdentity]: await machineIdentity(profile),
+  }
+  const sign = async () => {
+    headers.dpop = await dpopProof(privateJwk, "GET", url, access, nonceOf(url, privateJwk, nonces))
+  }
+  const deadline = combineSignals(signal, AbortSignal.timeout(USAGE_TIMEOUT_MS))
+  await sign()
+  let res = await fetch(url, { headers, signal: deadline })
+  rememberNonce(url, privateJwk, res, nonces)
+  rememberDpopServerTime(res, profile)
+  if (res.status === 401) calibrateDpopClock(res, profile)
+  if (await nonceChallenge(res)) {
+    await discard(res)
+    await sign()
+    res = await fetch(url, { headers, signal: deadline })
+    rememberNonce(url, privateJwk, res, nonces)
+    rememberDpopServerTime(res, profile)
+    if (res.status === 401) calibrateDpopClock(res, profile)
+  }
+  const body = await res.json().catch(() => undefined)
+  if (!res.ok) {
+    if (debugEnabled()) console.log(`[${PROVIDER}] GET ${url} HTTP ${res.status}`)
+    const error = new Error(`${profile.serviceName} 回答 HTTP ${res.status}`)
+    error.status = res.status
+    throw error
+  }
+  return body
+}
+
+/* ------------------------------------------------------------------ */
+/* DPoP                                                                */
+/* ------------------------------------------------------------------ */
+
+async function newDpopKey() {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])
+  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey)
+  return { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, d: jwk.d }
+}
+
+async function dpopProof(privateJwk, htm, htu, accessToken, nonce, iatOffset = clockSkewMs) {
+  if (!privateJwk?.d) throw new Error("DPoP key missing")
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    { kty: privateJwk.kty, crv: privateJwk.crv, x: privateJwk.x, y: privateJwk.y, d: privateJwk.d, ext: true },
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"],
+  )
+  const header = {
+    typ: "dpop+jwt",
+    alg: "ES256",
+    jwk: { kty: privateJwk.kty, crv: privateJwk.crv, x: privateJwk.x, y: privateJwk.y },
+  }
+  const payload = {
+    jti: base64url(randomBytes(16)),
+    htm,
+    htu,
+    iat: proofIat(iatOffset),
+    ...(nonce ? { nonce } : {}),
+  }
+  if (accessToken) payload.ath = base64url(createHash("sha256").update(accessToken).digest())
+  const input = `${base64url(JSON.stringify(header))}.${base64url(JSON.stringify(payload))}`
+  const signature = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    new TextEncoder().encode(input),
+  )
+  return `${input}.${base64url(signature)}`
+}
+
+/* ------------------------------------------------------------------ */
+/* machine identity                                                    */
+/* ------------------------------------------------------------------ */
+
+const IDENTITY_VERSION = 1
+const GENERIC_UUIDS = [
+  "03000200040005000006000700080009",
+  "00020003000400050006000700080009",
+  "123456781234567890abcddeefaabbcc",
+]
+
+let cachedIdentity
+let cachedIdentitySalt
+
+function machineIdentity(profile) {
+  const salt = profile.salts.machineFingerprint
+  if (cachedIdentity && cachedIdentitySalt === salt) return cachedIdentity
+  const snapshot = hardwareSnapshot()
+  const strong = [snapshot.machineId, snapshot.system?.uuid].filter(Boolean)
+  const quality = strong.length > 0 ? "strong" : snapshot.network.macAddresses.length > 0 ? "medium" : "weak"
+  const components = compactObject({
+    os_machine: componentHash("os_machine", snapshot.machineId, profile),
+    hardware_uuid: componentHash("hardware_uuid", snapshot.system.uuid, profile),
+    hardware_serial: componentHash("hardware_serial", snapshot.system.serial, profile),
+    hostname: componentHash("hostname", snapshot.os.hostname, profile),
+    system_shape: componentHash(
+      "system_shape",
+      stableJson({
+        manufacturer: snapshot.system.manufacturer,
+        model: snapshot.system.model,
+        cpu: snapshot.cpu,
+        platform: snapshot.os.platform,
+        distro: snapshot.os.distro,
+        arch: snapshot.os.arch,
+        memoryBucketGiB: snapshot.runtime.memoryBucketGiB,
+      }),
+      profile,
+    ),
+    mac: snapshot.network.macAddresses.slice(0, 8).map((value) => componentHash("mac", value, profile)),
+  })
+  const fingerprint = sha256(`${salt}${IDENTITY_VERSION}\0${stableJson(snapshot)}`)
+  cachedIdentity = Buffer.from(
+    JSON.stringify({ v: IDENTITY_VERSION, f: fingerprint, q: quality, c: components }),
+    "utf8",
+  ).toString("base64url")
+  cachedIdentitySalt = salt
+  return cachedIdentity
+}
+
+function hardwareSnapshot() {
+  const info = platformHardware()
+  const processors = cpus()
+  const nics = networkInterfaces()
+  const macs = Object.values(nics)
+    .flat()
+    .filter((entry) => entry && !entry.internal && validMac(entry.mac))
+    .map((entry) => entry.mac.toLowerCase())
+    .sort()
+  return {
+    machineId: info.machineId,
+    system: info.system,
+    cpu: {
+      manufacturer: info.cpu.manufacturer || "",
+      brand: info.cpu.brand || processors[0]?.model || "",
+      cores: info.cpu.cores || processors.length,
+      physicalCores: info.cpu.physicalCores || processors.length,
+    },
+    os: { platform: platform(), distro: info.os.distro, arch: arch(), hostname: hostname() },
+    runtime: {
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      shell: shellName(),
+      cpuCount: processors.length,
+      memoryBucketGiB: memoryBucket(totalmem()),
+    },
+    network: { macAddresses: macs.slice(0, 8), interfaceCount: Object.keys(nics).length },
+  }
+}
+
+function emptyHardware() {
+  return {
+    machineId: "",
+    system: { manufacturer: "", model: "", serial: "", uuid: "" },
+    cpu: { manufacturer: "", brand: "", cores: 0, physicalCores: 0 },
+    os: { distro: "" },
+  }
+}
+
+function platformHardware() {
+  try {
+    if (platform() === "win32") return windowsHardware(emptyHardware())
+    if (platform() === "darwin") return macHardware(emptyHardware())
+    return linuxHardware(emptyHardware())
+  } catch {
+    return emptyHardware()
+  }
+}
+
+function windowsHardware(base) {
+  const reg = (args) => {
+    try {
+      return execFileSync("reg", args, { encoding: "utf8", timeout: 6000, windowsHide: true })
+    } catch {
+      return ""
+    }
+  }
+  const guid = (() => {
+    const out = reg(["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"])
+    const match = out.match(/MachineGuid\s+REG_\w+\s+([^\r\n]+)/)
+    return match ? match[1].trim() : ""
+  })()
+  const script = [
+    "$p=Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue",
+    "$c=Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue",
+    "$b=Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue",
+    "$x=Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue|Select-Object -First 1",
+    "[pscustomobject]@{Manufacturer=$c.Manufacturer;Model=$c.Model;Serial=$b.SerialNumber;Uuid=$p.UUID;CpuManufacturer=$x.Manufacturer;CpuBrand=$x.Name;Cores=$x.NumberOfLogicalProcessors;PhysicalCores=$x.NumberOfCores}|ConvertTo-Json -Compress",
+  ].join(";")
+  let cs = {}
+  try {
+    cs = JSON.parse(
+      execFileSync("powershell", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
+        encoding: "utf8",
+        timeout: 12_000,
+        windowsHide: true,
+      }),
+    )
+  } catch {
+    /* identity falls back to what reg gave */
+  }
+  return {
+    machineId: guid,
+    system: {
+      manufacturer: cs.Manufacturer ?? "",
+      model: cs.Model ?? "",
+      serial: cs.Serial ?? "",
+      uuid: cs.Uuid ?? "",
+    },
+    cpu: {
+      manufacturer: cs.CpuManufacturer ?? "",
+      brand: cs.CpuBrand ?? "",
+      cores: nonNegative(cs.Cores),
+      physicalCores: nonNegative(cs.PhysicalCores),
+    },
+    os: { distro: `win32 ${release()}` },
+  }
+}
+
+function macHardware(base) {
+  const run = (file, args) => {
+    try {
+      return execFileSync(file, args, { encoding: "utf8", timeout: 6000 }).trim()
+    } catch {
+      return ""
+    }
+  }
+  const ioreg = run("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"])
+  const pick = (key) => {
+    const match = ioreg.match(new RegExp(`"${key}"\\s*=\\s*(?:<"([^"]+)">|"([^"]+)")`))
+    return match ? (match[1] || match[2] || "") : ""
+  }
+  const uuid = pick("IOPlatformUUID")
+  if (!uuid) return base
+  const [brand = "", physical = "", logical = ""] = run("/usr/sbin/sysctl", [
+    "-n",
+    "machdep.cpu.brand_string",
+    "hw.physicalcpu",
+    "hw.logicalcpu",
+  ]).split("\n")
+  return {
+    ...base,
+    machineId: uuid,
+    system: { manufacturer: "Apple Inc.", model: pick("model"), serial: pick("IOPlatformSerialNumber"), uuid },
+    cpu: {
+      manufacturer: "Apple Inc.",
+      brand: brand.trim(),
+      cores: nonNegative(logical) || nonNegative(physical),
+      physicalCores: nonNegative(physical) || nonNegative(logical),
+    },
+    os: { distro: `macOS ${release()}` },
+  }
+}
+
+function linuxHardware(base) {
+  const machineId = readFirst(["/etc/machine-id", "/var/lib/dbus/machine-id"])
+  const distro = readFirst(["/etc/os-release"])
+    .split("\n")
+    .find((line) => line.startsWith("PRETTY_NAME="))
+    ?.slice("PRETTY_NAME=".length)
+    .replace(/^['"]|['"]$/g, "") ?? `${platform()} ${release()}`
+  return {
+    ...base,
+    machineId,
+    system: { ...base.system },
+    cpu: { ...base.cpu },
+    os: { distro },
+  }
+}
+
+function readFirst(paths) {
+  for (const path of paths) {
+    try {
+      return readFileSync(path, "utf8").trim()
+    } catch {
+      /* next */
+    }
+  }
+  return ""
+}
+
+function shellName() {
+  const value = process.env.ComSpec || process.env.SHELL || ""
+  return value.split(/[\\/]/).pop() ?? ""
+}
+
+function componentHash(type, value, profile) {
+  if (!value || value === "{}") return undefined
+  return sha256(`${profile.salts.component}${IDENTITY_VERSION}:${type}\0${value}`)
+}
+
+function sha256(value) {
+  return createHash("sha256").update(value).digest("base64url")
+}
+
+function base64url(value) {
+  return Buffer.from(value).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`
+  if (value !== null && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`)
+      .join(",")}}`
+  }
+  return JSON.stringify(value)
+}
+
+function compactObject(value) {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, item]) => (Array.isArray(item) ? item.length > 0 : Boolean(item))),
+  )
+}
+
+function validMac(value) {
+  return typeof value === "string" && !/^00(?::00){5}$/.test(value) && /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i.test(value)
+}
+
+function memoryBucket(bytes) {
+  return Math.max(1, 2 ** Math.round(Math.log2(Math.max(1, bytes / 2 ** 30))))
+}
+
+function nonNegative(value) {
+  const number = Number(value)
+  return Number.isSafeInteger(number) && number >= 0 ? number : 0
+}
+
+/* ------------------------------------------------------------------ */
+/* the desktop app's saved session (Windows, one-time import)           */
+/* ------------------------------------------------------------------ */
+
+function readDesktopSession(profile, auth, nonces) {
+  const settings = profile.desktopImport
+  if (!settings.enabled || platform() !== "win32" || settings.localState.length === 0 || settings.session.length === 0) {
+    return undefined
+  }
+  const home = process.env.USERPROFILE ?? ""
+  if (home === "") return undefined
+  const localStatePath = join(home, ...settings.localState)
+  const sessionPath = join(home, ...settings.session)
+  let localState
+  let session
+  try {
+    localState = JSON.parse(readFileSync(localStatePath, "utf8"))
+    session = JSON.parse(readFileSync(sessionPath, "utf8"))
+  } catch {
+    return undefined
+  }
+  const wrapped = localState?.os_crypt?.encrypted_key
+  const blob = session?.protectedSessionToken
+  if (typeof wrapped !== "string" || typeof blob !== "string") return undefined
+  try {
+    const key = dpapiUnwrap(Buffer.from(wrapped, "base64").subarray(5))
+    const raw = Buffer.from(blob, "base64")
+    const nonce = raw.subarray(3, 15)
+    const body = raw.subarray(15)
+    const decipher = createDecipheriv("aes-256-gcm", key, nonce)
+    decipher.setAuthTag(body.subarray(body.length - 16))
+    const plain = Buffer.concat([decipher.update(body.subarray(0, body.length - 16)), decipher.final()])
+    const rawPlaintext = plain.toString("utf8")
+    const plaintext =
+      settings.plaintextPrefix && rawPlaintext.startsWith(settings.plaintextPrefix)
+        ? rawPlaintext.slice(settings.plaintextPrefix.length)
+        : rawPlaintext
+    const parsed = JSON.parse(plaintext)
+    if (typeof parsed?.refreshToken !== "string") return undefined
+    if (typeof parsed?.dpopNonce === "string" && parsed.dpopPrivateJwk?.x) {
+      const url = `${auth}${profile.tokenPath}`
+      rememberNonce(url, parsed.dpopPrivateJwk, { headers: { get: (name) => name.toLowerCase() === "dpop-nonce" ? parsed.dpopNonce : undefined } }, nonces)
+    }
+    return { refreshToken: parsed.refreshToken, dpopPrivateJwk: parsed.dpopPrivateJwk }
+  } catch {
+    return undefined
+  }
+}
+
+function dpapiUnwrap(blob) {
+  const script = [
+    "Add-Type -AssemblyName System.Security",
+    `$bytes = [Convert]::FromBase64String('${blob.toString("base64")}')`,
+    "$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, 'CurrentUser')",
+    "[Convert]::ToBase64String($plain)",
+  ].join(";")
+  const out = execFileSync("powershell", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8",
+    timeout: 15_000,
+    windowsHide: true,
+  })
+  return Buffer.from(out.trim(), "base64")
+}
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+// A browser sign-in is kept as {type:"oauth", access, refresh, expires, dpop};
+// an imported one as {type:"api", key, metadata:{refresh, expires, dpop}}. Both
+// shapes read the same way here.
+function accessOf(account) {
+  const value = account?.access ?? account?.key
+  return typeof value === "string" ? value : ""
+}
+
+function refreshOf(account) {
+  const value = account?.refresh ?? account?.metadata?.refresh
+  return typeof value === "string" ? value : ""
+}
+
+function dpopOf(account) {
+  return account?.dpop ?? account?.metadata?.dpop
+}
+
+function expiresOf(account) {
+  const value = Number(account?.expires ?? account?.metadata?.expires ?? 0)
+  return Number.isFinite(value) ? value : 0
+}
+
+function expiredSoon(account) {
+  const expires = expiresOf(account)
+  return expires > 0 && expires - Date.now() < 60_000
+}
+
+// A stable name for one account's concurrency slots, without putting a token
+// in a map key or a log line. The DPoP key stays the same across renewals and
+// is unique per sign-in, so it separates accounts that carry no id yet.
+function accountSlotKey(account) {
+  const id = account?.accountId ?? account?.metadata?.accountId ?? account?.email ?? account?.metadata?.email
+  if (typeof id === "string" && id.trim() !== "") return `id:${id.trim().toLowerCase()}`
+  const dpop = dpopOf(account)
+  if (dpop?.x && dpop?.y) return `dpop:${createHash("sha256").update(`${dpop.x}.${dpop.y}`).digest("hex").slice(0, 24)}`
+  const secret = refreshOf(account) || accessOf(account)
+  return `secret:${createHash("sha256").update(secret).digest("hex").slice(0, 24)}`
+}
+
+function accountWith(account, tokens) {
+  if (account?.type === "api") {
+    return {
+      ...account,
+      key: tokens.access,
+      metadata: {
+        ...(account.metadata ?? {}),
+        refresh: tokens.refresh || refreshOf(account),
+        expires: tokens.expires,
+      },
+    }
+  }
+  return {
+    ...account,
+    access: tokens.access,
+    refresh: tokens.refresh || refreshOf(account),
+    expires: tokens.expires,
+  }
+}
+
+function messageOf(error) {
+  if (!error) return "未知错误"
+  if (typeof error === "string") return error
+  return error.message ?? String(error)
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Aborted"))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason ?? new Error("Aborted"))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+function combineSignals(...signals) {
+  const valid = signals.filter(Boolean)
+  if (valid.length === 0) return undefined
+  if (valid.length === 1) return valid[0]
+  return AbortSignal.any(valid)
+}
+
+function nonceOf(url, privateJwk, nonces) {
+  if (!nonces || !privateJwk?.x) return undefined
+  return nonces.get(`${new URL(url).origin}\0${privateJwk.x}`)
+}
+
+function rememberNonce(url, privateJwk, response, nonces) {
+  const nonce = response?.headers?.get?.("DPoP-Nonce")
+  if (!nonce || !nonces || !privateJwk?.x) return
+  nonces.set(`${new URL(url).origin}\0${privateJwk.x}`, nonce)
+}
+
+async function nonceChallenge(response) {
+  if (![400, 401].includes(response.status)) return false
+  const challenge = response.headers.get("www-authenticate") ?? ""
+  if (challenge.includes("use_dpop_nonce")) return true
+  const body = await response.clone().json().catch(() => undefined)
+  return body?.error === "invalid_dpop_proof" || body?.error === "use_dpop_nonce"
+}
+
+function nonceError(response, body) {
+  if (![400, 401].includes(response.status)) return false
+  if (body?.error === "use_dpop_nonce" || body?.error === "invalid_dpop_proof") return true
+  return (response.headers.get("www-authenticate") ?? "").includes("use_dpop_nonce")
+}
+
+// The Date header is to the second, which is all a DPoP iat needs.
+function responseSkew(response) {
+  const server = Date.parse(response.headers.get("date") ?? "")
+  if (!Number.isFinite(server)) return undefined
+  return Math.round((server - Date.now()) / 1000) * 1000
+}

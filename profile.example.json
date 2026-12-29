@@ -1,0 +1,105 @@
+{
+  "configured": true,
+  "serviceName": "Acme Desktop",
+  "helpUrl": "https://acme.example/app",
+  "api": "https://api.acme.example",
+  "auth": "https://auth.acme.example",
+  "clientId": "acme-cli",
+  "scope": "openid profile email offline_access acme:use",
+  "tokenPath": "/oauth/token",
+  "deviceCodePath": "/api/auth/device/code",
+  "serverTimePath": "/api/auth/acme/time",
+  "usagePath": "/api/workspace/usage",
+  "fundedModelsPath": "/api/workspace/funded-models",
+  "sessionPath": "/api/auth/get-session",
+  "inferenceBase": "/api/workspace/inference/v1",
+  "turnPath": "/api/workspace/account-slots/turn",
+  "clientVersion": "0.1.0-rc.2045",
+  "userAgent": "acme-engine/latest/2.5.1/cli",
+  "headers": {
+    "serverTime": "x-acme-server-time",
+    "version": "x-acme-version",
+    "platform": "x-acme-platform",
+    "architecture": "x-acme-architecture",
+    "deviceLabel": "x-acme-device-label",
+    "timezone": "x-acme-timezone",
+    "installation": "x-acme-installation",
+    "machineIdentity": "x-acme-machine-identity",
+    "surface": "x-acme-surface",
+    "conversation": "x-acme-conversation",
+    "conversationCreatedAt": "x-acme-conversation-created-at",
+    "accountTurn": "x-acme-account-turn",
+    "inferenceProgress": "x-acme-inference-progress",
+    "attention": "x-acme-attention",
+    "resumable": "x-acme-resumable",
+    "emberFallback": "x-acme-fallback-v1",
+    "emberTurnId": "x-acme-turn-id",
+    "requestId": "x-acme-request-id"
+  },
+  "flags": {
+    "surface": "desktop",
+    "inferenceProgress": "1",
+    "attention": "watching",
+    "resumable": "1",
+    "emberFallback": "1"
+  },
+  "conversationPrefix": "ses_acme_chat_",
+  "turnIdPrefix": "msg_",
+  "deviceLabel": "Acme Desktop",
+  "deviceLabels": {
+    "darwin": "Acme Desktop on macOS",
+    "win32": "Acme Desktop on Windows",
+    "linux": "Acme Desktop on Linux"
+  },
+  "installation": {
+    "dir": "acme-desktop",
+    "file": "installation.json",
+    "prefix": "ai_",
+    "pattern": "^ai_[a-f0-9]{64}$",
+    "salt": "acme:installation:"
+  },
+  "salts": {
+    "machineFingerprint": "acme:machine-fingerprint:v",
+    "component": "acme:machine-component:v"
+  },
+  "desktopImport": {
+    "enabled": true,
+    "localState": [
+      "AppData",
+      "Roaming",
+      "acme-desktop",
+      "Local State"
+    ],
+    "session": [
+      ".acme",
+      "native",
+      "desktop",
+      "session.json"
+    ],
+    "plaintextPrefix": "av3:"
+  },
+  "seedModels": {
+    "free": {
+      "name": "Acme Free",
+      "context": 200000,
+      "output": 32768
+    },
+    "regional": {
+      "name": "Acme Regional",
+      "context": 200000,
+      "output": 32768,
+      "tag": "需海外网络"
+    },
+    "foreign": {
+      "name": "Acme Foreign",
+      "context": 200000,
+      "output": 32768,
+      "tag": "需海外网络"
+    }
+  },
+  "usage": {
+    "dailyName": "今日额度",
+    "promotionSuffix": "额度",
+    "promotionFallback": "推广模型"
+  }
+}
