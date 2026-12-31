@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.6.0
+
+- 修正模型上下文与最大输出的展示上限：不再把所有模型统一写成 200K / 32K。
+- 种子模型按实际情况分别配置：`free` 为 200K / 32K、`muse-ember` 为 1M / 32K、`gemini-neon` 为 1,048,576 / 32K。
+- `provider.models` 现在优先读取账号实时模型列表返回的限制字段，支持 `context`、`contextWindow`、`context_window`、`contextLength`、`maxInputTokens`、`inputContextWindow`、`maxOutputTokens`、`maxTokens` 等常见平铺或嵌套写法，也支持 `1m` / `64k` 这类字符串；无效值回退到种子值。
+- 新增模型限制解析测试。它验证实时字段覆盖种子值以及无效值回退；未用真实账号验证线上字段名。
+
 ## 0.5.0
 
 - 简化安装流程：协议内置在插件里，公开仓库安装后登录即可使用，不再需要额外配置文件、私有仓库、`gh` 或环境变量。

@@ -86,13 +86,13 @@ export const DEFAULT_PROTOCOL = {
     },
     "muse-ember": {
       "name": "Muse Ember 1.1",
-      "context": 200000,
+      "context": 1000000,
       "output": 32768,
       "tag": "需海外网络"
     },
     "gemini-neon": {
       "name": "Gemini Helium",
-      "context": 200000,
+      "context": 1048576,
       "output": 32768,
       "tag": "需海外网络"
     }

@@ -43,6 +43,7 @@ const state = {
   requireServerClock: true,
   serverTimeSyncs: 0,
   exposeServerTime: true,
+  modelLimits: [],
   rejectedDpopClocks: 0,
   deviceProofServerNow: 0,
 }
@@ -150,6 +151,7 @@ const server = createServer((req, res) => {
         models: [
           { id: "free", label: "Acme Free Workspace" },
           { id: "regional", label: "Acme Regional" },
+          ...state.modelLimits,
         ],
         defaultModel: "free",
       })
@@ -276,12 +278,37 @@ await check("sign-in asks for a device code, then finishes by itself", async () 
 
 await check("the funded list and the region-locked models are both listed", async () => {
   const provider = { models: { free: { id: "free", name: "seed" } } }
+  state.modelLimits = [
+    { id: "regional", label: "Acme Regional", context_window: "1m", max_output_tokens: "64k" },
+    { id: "dynamic", label: "Acme Dynamic", limit: { context: 262144, output: 16384 } },
+  ]
   const models = await plugin.provider.models(provider, { auth: signedIn })
   // Seed models stay listed with their profile-supplied region note.
-  assert.deepEqual(Object.keys(models).sort(), ["foreign", "free", "regional"])
+  assert.deepEqual(Object.keys(models).sort(), ["dynamic", "foreign", "free", "regional"])
   assert.equal(models.free.name, "Acme Free Workspace")
   assert.equal(models.regional.free, true)
   assert.equal(models.regional.tag, "需海外网络")
+  assert.equal(models.free.limit.context, 200000, "the free model keeps its 200K seed limit")
+  assert.equal(models.regional.limit.context, 1000000, "a live context_window overrides the seed")
+  assert.equal(models.regional.limit.output, 64000, "a live max_output_tokens overrides the seed")
+  assert.equal(models.dynamic.limit.context, 262144, "nested live limits are used")
+  assert.equal(models.dynamic.limit.output, 16384, "nested live output limits are used")
+  state.modelLimits = []
+})
+
+await check("model limit parsing accepts common field spellings and ignores invalid values", async () => {
+  assert.deepEqual(_internal.modelLimitsOf({ context_length: "128000" }, {}), {
+    context: 128000,
+    output: 32768,
+  })
+  assert.deepEqual(_internal.modelLimitsOf({ max_input_tokens: 1048576, max_tokens: "64K" }, {}), {
+    context: 1048576,
+    output: 64000,
+  })
+  assert.deepEqual(_internal.modelLimitsOf({ context_context: "not-a-number", maxTokens: -5 }, { context: 131072, output: 8192 }), {
+    context: 131072,
+    output: 8192,
+  })
 })
 
 await check("a request carries DPoP, ath and the machine identity", async () => {

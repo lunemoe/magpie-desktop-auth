@@ -493,8 +493,9 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
             if (typeof entry?.id !== "string" || entry.id.trim() === "") continue
             const id = entry.id.trim()
             const seed = profile.seedModels[id] ?? {}
+            const limits = modelLimitsOf(entry, seed)
             models[id] = {
-              ...seedModelOf(id, seed),
+              ...seedModelOf(id, seed, limits),
               name: typeof entry.label === "string" && entry.label !== "" ? entry.label : (seed.name ?? id),
             }
           }
@@ -529,6 +530,7 @@ export default { id: PROVIDER, server: DesktopAuthPlugin }
 export const _internal = {
   dpopProof,
   machineIdentity,
+  modelLimitsOf,
   signInResult,
   readDesktopSession,
 }
@@ -1131,11 +1133,79 @@ function newConversationId(profile) {
   return `${profile.conversationPrefix}${randomUUID().replace(/-/g, "")}`
 }
 
-function seedModelOf(id, seed) {
+const CONTEXT_LIMIT_KEYS = [
+  "context",
+  "contextWindow",
+  "context_window",
+  "contextLength",
+  "context_length",
+  "maxContext",
+  "max_context",
+  "maxContextTokens",
+  "max_context_tokens",
+  "maxInputTokens",
+  "max_input_tokens",
+  "inputContext",
+  "input_context",
+  "inputContextWindow",
+  "input_context_window",
+]
+
+const OUTPUT_LIMIT_KEYS = [
+  "output",
+  "outputTokens",
+  "output_tokens",
+  "maxOutput",
+  "max_output",
+  "maxOutputTokens",
+  "max_output_tokens",
+  "maxTokens",
+  "max_tokens",
+  "outputLimit",
+  "output_limit",
+]
+
+function tokenLimit(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined
+  }
+  if (typeof value !== "string") return undefined
+  const match = value.trim().replace(/,/g, "").match(/^(\d+(?:\.\d+)?)\s*([kKmM])?$/)
+  if (!match) return undefined
+  const multiplier = match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2]?.toLowerCase() === "k" ? 1_000 : 1
+  const tokens = Math.floor(Number(match[1]) * multiplier)
+  return Number.isFinite(tokens) && tokens > 0 ? tokens : undefined
+}
+
+function firstTokenLimit(sources, keys) {
+  for (const key of keys) {
+    for (const source of sources) {
+      if (!source || typeof source !== "object" || Array.isArray(source) || !(key in source)) continue
+      const tokens = tokenLimit(source[key])
+      if (tokens !== undefined) return tokens
+    }
+  }
+  return undefined
+}
+
+// Prefer limits published by the account's live model list, then fall back to
+// the per-model seed values. Accept common flat and nested field spellings.
+function modelLimitsOf(entry, seed) {
+  const raw = entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {}
+  const nested = ["limit", "limits", "capabilities", "spec", "metadata", "model", "defaults", "tokenLimits", "token_limits"]
+    .map((key) => raw[key])
+    .filter((value) => value && typeof value === "object" && !Array.isArray(value))
+  const sources = [raw, ...nested]
+  const context = firstTokenLimit(sources, CONTEXT_LIMIT_KEYS) ?? tokenLimit(seed?.context) ?? 200000
+  const output = firstTokenLimit(sources, OUTPUT_LIMIT_KEYS) ?? tokenLimit(seed?.output) ?? 32768
+  return { context, output }
+}
+
+function seedModelOf(id, seed, limits = modelLimitsOf({}, seed)) {
   return {
     id,
     name: seed?.name ?? id,
-    limit: { context: seed?.context ?? 200000, output: seed?.output ?? 32768 },
+    limit: limits,
     tool_call: true,
     modalities: { input: ["text", "image"] },
     free: true,
