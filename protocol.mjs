@@ -10,11 +10,11 @@ export const DEFAULT_PROTOCOL = {
   "deviceCodePath": "/api/auth/device/code",
   "serverTimePath": "/api/auth/freecode/time",
   "usagePath": "/api/workspace/usage",
-  "fundedModelsPath": "/api/workspace/funded-models",
+  "fundedModelsPath": "/api/workspace/funded-models?launches=1",
   "sessionPath": "/api/auth/get-session",
   "inferenceBase": "/api/workspace/inference/v1",
   "turnPath": "/api/workspace/account-slots/turn",
-  "clientVersion": "0.1.0-rc.2045",
+  "clientVersion": "0.1.0-rc.2049",
   "userAgent": "opencode/latest/2.5.1/cli",
   "headers": {
     "serverTime": "x-freecode-server-time",
@@ -34,6 +34,7 @@ export const DEFAULT_PROTOCOL = {
     "resumable": "x-freecode-resumable",
     "emberFallback": "x-freecode-ember-fallback-v1",
     "emberTurnId": "x-freecode-ember-turn-id",
+    "desktopFundedCatalog": "x-freecode-desktop-funded-catalog",
     "requestId": "x-freecode-request-id"
   },
   "flags": {
@@ -41,7 +42,8 @@ export const DEFAULT_PROTOCOL = {
     "inferenceProgress": "1",
     "attention": "watching",
     "resumable": "1",
-    "emberFallback": "1"
+    "emberFallback": "1",
+    "desktopFundedCatalog": "1"
   },
   "conversationPrefix": "ses_freecode_chat_",
   "turnIdPrefix": "msg_",

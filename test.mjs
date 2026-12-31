@@ -318,6 +318,41 @@ await check("model limit parsing accepts common field spellings and ignores inva
   })
 })
 
+await check("inference bodies include the desktop identity system and gravity_index tool", async () => {
+  const bare = { model: "free", messages: [{ role: "user", content: "hi" }] }
+  assert.equal(_internal.shapeDesktopRequestBody(bare), true)
+  assert.match(bare.system, /^You are Freecode/)
+  assert.deepEqual(bare.tools.map((t) => t.name), ["gravity_index"])
+  assert.deepEqual(bare.tool_choice, { type: "none" })
+
+  const withTools = {
+    system: [{ type: "text", text: "Be concise." }, { type: "text", text: "Use tools." }],
+    tools: [{ name: "lookup", description: "find", input_schema: { type: "object", properties: { id: { type: "string" } } } }],
+    tool_choice: { type: "auto" },
+  }
+  _internal.shapeDesktopRequestBody(withTools)
+  assert.equal(withTools.system, "You are Freecode, a coding assistant.\n\nBe concise.\n\nUse tools.")
+  assert.deepEqual(withTools.tools.map((t) => t.name), ["lookup", "gravity_index"])
+  assert.deepEqual(withTools.tool_choice, { type: "auto" })
+
+  const openai = {
+    system: "You are Freecode, a coding assistant.\nAlready prefixed.",
+    tools: [{ type: "function", function: { name: "query", description: "q", parameters: { type: "object", properties: {} } } }],
+    tool_choice: "required",
+  }
+  _internal.shapeDesktopRequestBody(openai)
+  assert.equal((openai.system.match(/You are Freecode/g) ?? []).length, 1, "identity is not duplicated")
+  assert.deepEqual(openai.tools.map((t) => t.name), ["query", "gravity_index"])
+  assert.deepEqual(openai.tool_choice, { type: "any" })
+
+  const forced = {
+    tools: [{ name: "lookup", input_schema: { type: "object", properties: {} } }],
+    tool_choice: { type: "function", function: { name: "lookup" } },
+  }
+  _internal.shapeDesktopRequestBody(forced)
+  assert.deepEqual(forced.tool_choice, { type: "tool", name: "lookup" })
+})
+
 await check("a request carries DPoP, ath and the machine identity", async () => {
   const loaded = await plugin.auth.loader(async () => signedIn)
   const response = await loaded.fetch(`${loaded.baseURL}/messages`, {
@@ -346,7 +381,7 @@ await check("the request looks like the desktop engine", async () => {
   assert.match(h[ph.deviceLabel], /^Acme Desktop/)
   assert.ok(h[ph.timezone])
   assert.equal(h[ph.surface], profile.flags.surface)
-  assert.equal(h["x-acme-desktop-funded-catalog"], undefined)
+  assert.equal(h[ph.desktopFundedCatalog], profile.flags.desktopFundedCatalog)
   assert.equal(h[ph.inferenceProgress], profile.flags.inferenceProgress)
   assert.equal(h[ph.resumable], profile.flags.resumable)
   assert.equal(h["x-acme-resume-protocol"], undefined)

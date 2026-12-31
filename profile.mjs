@@ -52,6 +52,7 @@ function headersOf(value) {
     resumable: headerName(raw.resumable, "x-desktop-auth-resumable"),
     emberFallback: headerName(raw.emberFallback, "x-desktop-auth-fallback"),
     emberTurnId: headerName(raw.emberTurnId, "x-desktop-auth-turn-id"),
+    desktopFundedCatalog: headerName(raw.desktopFundedCatalog, "x-desktop-auth-funded-catalog"),
     requestId: headerName(raw.requestId, "x-desktop-auth-request-id"),
   }
 }
@@ -92,6 +93,7 @@ export function normalizeProfile(input, { configured = undefined } = {}) {
       attention: string(flags.attention, "watching"),
       resumable: string(flags.resumable, "1"),
       emberFallback: string(flags.emberFallback, "1"),
+      desktopFundedCatalog: string(flags.desktopFundedCatalog, "1"),
     },
     conversationPrefix: string(raw.conversationPrefix, "ses_desktop_auth_"),
     turnIdPrefix: string(raw.turnIdPrefix, "msg_"),

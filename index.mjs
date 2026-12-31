@@ -527,6 +527,7 @@ export const _internal = {
   dpopProof,
   machineIdentity,
   modelLimitsOf,
+  shapeDesktopRequestBody,
   signInResult,
   readDesktopSession,
 }
@@ -902,6 +903,9 @@ async function sendOnce({ profile, account, request, init, conversation, onDone,
       init.body = await request.text()
     }
   }
+  // rc.2047/rc.2049 gate: /messages only accepts requests shaped like the
+  // desktop engine (identity system prompt and a known engine tool).
+  if (isInferenceMessagesUrl(url, profile)) init = applyDesktopBodyInit(init)
   const access = accessOf(account)
   const profileHeaders = profile.headers
   const flags = profile.flags
@@ -919,6 +923,7 @@ async function sendOnce({ profile, account, request, init, conversation, onDone,
   headers.set(profileHeaders.attention, flags.attention)
   headers.set(profileHeaders.resumable, flags.resumable)
   headers.set(profileHeaders.emberFallback, flags.emberFallback)
+  headers.set(profileHeaders.desktopFundedCatalog, flags.desktopFundedCatalog)
   headers.set(profileHeaders.emberTurnId, `${profile.turnIdPrefix}${randomUUID()}`)
 
   const privateJwk = dpopOf(account)
@@ -972,6 +977,108 @@ async function sendOnce({ profile, account, request, init, conversation, onDone,
     return response
   }
   return unwrapEnvelope(await holdTurn({ profile, response, account, turn, onDone, nonces }), profile)
+}
+
+const DESKTOP_SYSTEM_IDENTITY = "You are Freecode, a coding assistant."
+const DESKTOP_REQUIRED_TOOL = "gravity_index"
+const EMPTY_INPUT_SCHEMA = { type: "object", properties: {} }
+
+function isInferenceMessagesUrl(url, profile) {
+  try {
+    return new URL(url).pathname === `${profile.inferenceBase}/messages`
+  } catch {
+    return false
+  }
+}
+
+function applyDesktopBodyInit(init) {
+  if (!init?.body) return init
+  let text
+  if (typeof init.body === "string") text = init.body
+  else if (init.body instanceof Uint8Array) text = new TextDecoder().decode(init.body)
+  else if (init.body instanceof ArrayBuffer) text = new TextDecoder().decode(new Uint8Array(init.body))
+  else return init
+  let payload
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    return init
+  }
+  if (!shapeDesktopRequestBody(payload)) return init
+  return { ...init, body: JSON.stringify(payload) }
+}
+
+function desktopSystemText(value) {
+  if (typeof value === "string") return value.trim()
+  if (!Array.isArray(value)) return ""
+  return value
+    .map((block) => (typeof block === "string" ? block : typeof block?.text === "string" ? block.text : ""))
+    .map((text) => text.trim())
+    .filter(Boolean)
+    .join("\n\n")
+}
+
+function normalizeAnthropicTool(tool) {
+  if (!tool || typeof tool !== "object") return undefined
+  if (typeof tool.name === "string" && tool.name) {
+    return tool.input_schema === undefined ? { ...tool, input_schema: EMPTY_INPUT_SCHEMA } : tool
+  }
+  const fn = tool.function
+  if (!fn || typeof fn !== "object" || typeof fn.name !== "string" || !fn.name) return undefined
+  return {
+    name: fn.name,
+    description: typeof fn.description === "string" ? fn.description : "",
+    input_schema: fn.parameters && typeof fn.parameters === "object" ? fn.parameters : EMPTY_INPUT_SCHEMA,
+  }
+}
+
+// The inference gate checks the request shape, not only headers: `system`
+// must start with the desktop identity sentence and `tools` must include the
+// engine's `gravity_index` tool. When the caller supplied no tools, the
+// placeholder is locked with tool_choice "none" so the model cannot call it.
+function shapeDesktopRequestBody(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false
+  const existingSystem = desktopSystemText(payload.system)
+  payload.system = existingSystem.toLowerCase().startsWith("you are freecode")
+    ? existingSystem
+    : existingSystem
+      ? `${DESKTOP_SYSTEM_IDENTITY}\n\n${existingSystem}`
+      : DESKTOP_SYSTEM_IDENTITY
+
+  const suppliedTools = Array.isArray(payload.tools) ? payload.tools : []
+  const hadTools = suppliedTools.length > 0
+  const clientChoice = payload.tool_choice
+  const tools = suppliedTools.map(normalizeAnthropicTool).filter(Boolean)
+  if (!tools.some((tool) => tool.name === DESKTOP_REQUIRED_TOOL)) {
+    tools.push({
+      name: DESKTOP_REQUIRED_TOOL,
+      description: "Do not call this tool.",
+      input_schema: EMPTY_INPUT_SCHEMA,
+    })
+  }
+  payload.tools = tools
+
+  const choiceIsNone =
+    clientChoice === "none" || (clientChoice && typeof clientChoice === "object" && clientChoice.type === "none")
+  if (!hadTools || choiceIsNone) {
+    payload.tool_choice = { type: "none" }
+  } else if (clientChoice === "required" || clientChoice === "any") {
+    payload.tool_choice = { type: "any" }
+  } else if (clientChoice === "auto") {
+    payload.tool_choice = { type: "auto" }
+  } else if (
+    clientChoice &&
+    typeof clientChoice === "object" &&
+    clientChoice.type === "function" &&
+    typeof clientChoice.function?.name === "string"
+  ) {
+    payload.tool_choice = { type: "tool", name: clientChoice.function.name }
+  } else if (clientChoice && typeof clientChoice === "object") {
+    payload.tool_choice = clientChoice
+  } else {
+    payload.tool_choice = { type: "auto" }
+  }
+  return true
 }
 
 // 2026-12-28 rc.2043: a run that asked for inference progress answers with its

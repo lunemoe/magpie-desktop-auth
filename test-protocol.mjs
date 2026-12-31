@@ -214,6 +214,10 @@ await check("an inference-progress envelope keeps a split multi-byte reply intac
   assert.equal(response.headers.get("x-acme-frame"), "unwrapped")
   const body = await response.json()
   assert.equal(body.content[0].text, "你好，世界")
+  const sent = JSON.parse(state.lastRequestBody)
+  assert.match(sent.system, /^You are Freecode/)
+  assert.deepEqual(sent.tools.map((tool) => tool.name), ["gravity_index"])
+  assert.deepEqual(sent.tool_choice, { type: "none" })
   assert.ok(state.lastTurn, "the request carried an account turn")
   await waitFor(
     () => state.turns.some((turn) => turn.action === "release" && turn.turn === state.lastTurn),

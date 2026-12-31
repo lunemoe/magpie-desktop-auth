@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.6.2
+
+- 适配桌面端 `rc.2047` / `rc.2049` 推理门禁：客户端版本升至 `0.1.0-rc.2049`，推理请求补发 `x-freecode-desktop-funded-catalog: 1`。
+- `/messages` 请求体现在自动整理为桌面引擎形状：`system` 以 `You are Freecode, a coding assistant.` 开头，`tools` 补齐 `gravity_index` 占位工具；调用方未提供工具时用 `tool_choice: {type:"none"}` 禁止模型调用占位工具，已有工具与 `tool_choice` 语义保持不变（支持 Anthropic 与 OpenAI function 两种工具形状）。
+- 模型目录与额度中的 funded-models 请求改为 `/api/workspace/funded-models?launches=1`，与桌面端一致。
+- 新增请求体整形单元测试与协议集成断言；使用真实账号验证流式推理返回 200 与 `OK`。
+
 ## 0.6.1
 
 - 每次请求（含 429/5xx 重试）都重新获取每账号本地并发槽位；退避等待前释放槽位，重试成功后继续持有槽位直到流结束或取消。
