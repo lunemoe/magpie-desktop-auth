@@ -39,6 +39,7 @@ const state = {
   requireNonce: false,
   nonces: new Map(),
   nonceChallenges: 0,
+  turns: [],
 }
 let profile
 
@@ -208,12 +209,14 @@ const server = createServer(async (req, res) => {
   }
 
   if (url.pathname === "/api/workspace/account-slots/turn") {
+    if (checkNonce(req, res)) return
     let parsed = {}
     try {
       parsed = JSON.parse(body)
     } catch {
       /* empty */
     }
+    state.turns.push(parsed)
     return json(res, 200, { active: parsed.action !== "release" })
   }
 
@@ -474,6 +477,7 @@ await check("a magpie cancellation aborts usage promptly", async () => {
 await check("a DPoP-Nonce challenge is answered on login, refresh, models, usage and inference", async () => {
   state.requireNonce = true
   const beforeChallenges = state.nonceChallenges
+  state.turns = []
   const signed = await signIn()
   store.set(signed.accountId, signed)
 
@@ -503,6 +507,8 @@ await check("a DPoP-Nonce challenge is answered on login, refresh, models, usage
   )
   assert.equal(response.status, 200, "inference answered the nonce")
   await response.json()
+  for (let i = 0; i < 50 && !state.turns.some((turn) => turn.action === "release"); i += 1) await sleep(20)
+  assert.ok(state.turns.some((turn) => turn.action === "release"), "the turn release also answered the nonce challenge")
   assert.ok(state.nonceChallenges > beforeChallenges, "the server did challenge at least once")
   state.requireNonce = false
 })

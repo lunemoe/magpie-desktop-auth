@@ -46,13 +46,22 @@ const account = {
   accountId: "protocol@example.com",
   dpop: { kty: privateJwk.kty, crv: privateJwk.crv, x: privateJwk.x, y: privateJwk.y, d: privateJwk.d },
 }
+const peerAccount = { ...account, accountId: "peer@example.com" }
 
 const state = {
   scenario: "envelope",
   messages: 0,
   inner429Sent: false,
+  first429Sent: false,
+  peer429Count: 0,
+  tokenFailure: "",
+  tokenStatus: 400,
+  slotHits: [],
+  retry429Sent: false,
   turns: [],
   lastTurn: undefined,
+  lastMethod: undefined,
+  lastRequestBody: undefined,
 }
 let profile
 
@@ -76,6 +85,13 @@ const server = createServer(async (req, res) => {
   let body = ""
   for await (const chunk of req) body += chunk
 
+  if (url.pathname === "/oauth/token") {
+    if (state.tokenFailure) {
+      return json(res, state.tokenStatus, { error: state.tokenFailure })
+    }
+    return json(res, 400, { error: "invalid_request" })
+  }
+
   if (url.pathname === "/api/workspace/account-slots/turn") {
     const parsed = JSON.parse(body)
     state.turns.push(parsed)
@@ -88,6 +104,42 @@ const server = createServer(async (req, res) => {
 
   state.messages += 1
   state.lastTurn = req.headers[profile.headers.accountTurn]
+  state.lastMethod = req.method
+  state.lastRequestBody = body
+
+  if (state.scenario === "slot-held") {
+    state.slotHits.push(req.headers.authorization)
+    if (req.headers.authorization === "DPoP slot_retry" && !state.retry429Sent) {
+      state.retry429Sent = true
+      return json(
+        res,
+        429,
+        { type: "error", error: { message: "All runs are busy." } },
+        { "retry-after": "0.05" },
+      )
+    }
+    // Hold the response stream open so the request keeps its slot until the
+    // client cancels or reads it.
+    res.writeHead(200, { "content-type": "application/json" })
+    res.write('{"id":"msg_held","content":[{"type":"text","text":"')
+    return
+  }
+  if (state.scenario === "peer-busy" && req.headers.authorization === `DPoP peer_token`) {
+    // Both slot-holding requests are refused with a long backoff. A third
+    // request must still get through immediately, which only works if the
+    // waiting attempts released their local slots before sleeping. Only the
+    // first two requests (the original attempts) are refused; retries succeed.
+    if (state.peerAttempts < 2) {
+      state.peerAttempts += 1
+      return json(
+        res,
+        429,
+        { type: "error", error: { message: "All runs are busy." } },
+        { "retry-after": "0.4" },
+      )
+    }
+    return json(res, 200, reply)
+  }
 
   if (state.scenario === "envelope") {
     const payload = Buffer.from(JSON.stringify(reply), "utf8")
@@ -144,6 +196,7 @@ profile = testProfile(origin)
 
 const plugin = await DesktopAuthPlugin({ client: { app: { log() {} } } }, { profile })
 const loader = await plugin.auth.loader(async () => account)
+const peerLoader = await plugin.auth.loader(async () => ({ ...peerAccount, access: "peer_token" }))
 
 function infer(init = {}) {
   return loader.fetch(`${loader.baseURL}/messages`, {
@@ -201,6 +254,98 @@ await check("cancelling during a long 429 backoff stops promptly", async () => {
   await assert.rejects(pending, /test cancelled the retry wait/)
   assert.ok(Date.now() - started < 1_000, `the retry wait ended promptly (${Date.now() - started}ms)`)
   assert.equal(state.turns.filter((turn) => turn.action === "release").length, 1)
+})
+
+await check("a 429 backoff releases the local slot for another request", async () => {
+  state.scenario = "peer-busy"
+  state.first429Sent = false
+  state.peerAttempts = 0
+  const sendPeer = () => peerLoader.fetch(`${peerLoader.baseURL}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "free", max_tokens: 8, messages: [] }),
+  })
+  const first = sendPeer()
+  const second = sendPeer()
+  await waitFor(() => state.peerAttempts === 2, "both slot-holding requests reached the 429")
+  const started = Date.now()
+  const third = await sendPeer()
+  assert.equal(third.status, 200, "a third request ran while both slots were backing off")
+  assert.ok(Date.now() - started < 350, "it did not wait the whole retry-after")
+  assert.equal(state.lastMethod, "POST")
+  await third.json()
+  const [firstResult, secondResult] = await Promise.all([first, second])
+  assert.equal(firstResult.status, 200, "the first request retried and succeeded")
+  assert.equal(secondResult.status, 200, "the second request retried and succeeded")
+  await firstResult.body.cancel()
+  await secondResult.body.cancel()
+})
+
+await check("transient token exchange failures are not reported as a dead sign-in", async () => {
+  state.scenario = "slow-429"
+  state.tokenStatus = 503
+  state.tokenFailure = ""
+  const controller = new AbortController()
+  const pending = infer({ signal: controller.signal })
+  setTimeout(() => controller.abort(new Error("stop before retry")), 40)
+  await assert.rejects(pending, /stop before retry/)
+  state.tokenFailure = "temporarily_unavailable"
+  let caught
+  try {
+    await plugin.auth.refresh(account)
+  } catch (error) {
+    caught = error
+  }
+  state.tokenFailure = ""
+  assert.ok(caught, "the transient refresh error is thrown")
+  assert.equal(caught.signIn, undefined, "it must not mark the sign-in as expired")
+})
+
+await check("a retried response still holds a per-account slot while streaming", async () => {
+  state.scenario = "slot-held"
+  state.retry429Sent = false
+  state.slotHits = []
+  const loaderWithToken = (token) =>
+    plugin.auth.loader(async () => ({ ...peerAccount, access: token }))
+  const sendToken = async (token) => {
+    const slotLoader = await loaderWithToken(token)
+    return slotLoader.fetch(`${slotLoader.baseURL}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "x-api-key": token },
+      body: JSON.stringify({ model: "free", max_tokens: 8, messages: [] }),
+    })
+  }
+  const heldRetry = sendToken("slot_retry")
+  const heldPlain = sendToken("slot_plain")
+  await waitFor(
+    () => state.slotHits.filter((h) => h === "DPoP slot_retry").length === 2 && state.slotHits.includes("DPoP slot_plain"),
+    "both streams are open",
+  )
+  const third = sendToken("slot_third")
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(
+    state.slotHits.includes("DPoP slot_third"),
+    false,
+    "the third request waits while two retried/streaming requests hold both slots",
+  )
+  await (await heldRetry).body.cancel()
+  await waitFor(() => state.slotHits.includes("DPoP slot_third"), "cancelling a stream frees its slot for the queued request")
+  await (await third).body.cancel()
+  await (await heldPlain).body.cancel()
+})
+
+await check("a Request object input keeps its method and body", async () => {
+  state.scenario = "envelope"
+  const request = new Request(`${loader.baseURL}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "free", max_tokens: 8, messages: [] }),
+  })
+  const response = await loader.fetch(request)
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).id, "msg_envelope")
+  assert.equal(state.lastMethod, "POST")
+  assert.match(state.lastRequestBody, /"model":"free"/)
 })
 
 console.log(failures === 0 ? "\nall protocol checks passed" : `\n${failures} protocol check(s) failed`)

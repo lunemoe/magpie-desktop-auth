@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.6.1
+
+- 每次请求（含 429/5xx 重试）都重新获取每账号本地并发槽位；退避等待前释放槽位，重试成功后继续持有槽位直到流结束或取消。
+- 模型条目同时写出旧版 `config` 形状（`tool_call`、`modalities`）和 `provider.models` 的 `capabilities` 形状（`toolcall`、`attachment`、`reasoning`、显式输入输出模态布尔值），避免 Magpie 按 models.dev 猜测能力。
+- 模型限制解析补充 `input_tokens` / `inputTokens`；`index.mjs` 支持 `Request` 对象输入（保留方法、请求体、信号）与 `URL` 输入，未传方法时默认 `POST`。
+- 令牌刷新只在 OAuth 明确返回 `invalid_grant` / `invalid_token` / `access_denied` 时标记登录失效，瞬态 400/401/5xx 不再误标账号过期。
+- 账号 turn 的续期与释放请求现在携带 DPoP-Nonce，并能响应 `use_dpop_nonce` 挑战重试一次，避免续期/释放因 Nonce 被拒后服务端槽位长期不释放。
+- 新增回归测试：退避期间释放槽位、重试后的流仍占槽位、瞬态刷新失败不标过期、模型能力布尔字段、`Request` 输入。
+- `protocol.mjs` 的默认额度文案改为中性表述；`package.json` 描述与 Magpie 摘要更新为内置协议的零配置安装说明。
+
 ## 0.6.0
 
 - 修正模型上下文与最大输出的展示上限：不再把所有模型统一写成 200K / 32K。

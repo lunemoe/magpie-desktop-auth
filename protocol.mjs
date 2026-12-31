@@ -98,8 +98,8 @@ export const DEFAULT_PROTOCOL = {
     }
   },
   "usage": {
-    "dailyName": "今日免费额度",
-    "promotionSuffix": "额度",
-    "promotionFallback": "推广模型"
+    "dailyName": "今日额度",
+    "promotionSuffix": "",
+    "promotionFallback": "额外额度"
   }
 }

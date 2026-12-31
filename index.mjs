@@ -435,28 +435,24 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
             let account = await getAuth()
             const conversation = conversationOf(init?.headers, profile)
             for (let attempt = 0; ; attempt += 1) {
-              const rawRelease = await slotsFor(account).acquire()
-              let released = false
-              const release = () => {
-                if (released) return
-                released = true
-                rawRelease()
-              }
-              let response
-              try {
-                response = await send({ profile, account, request, init, conversation, log, onDone: release, nonces: dpopNonces })
-              } catch (error) {
-                release()
-                throw error
-              }
+              // send() takes a fresh per-account slot for every attempt,
+              // including retries after 429/5xx, and gives it back before
+              // waiting for the next attempt.
+              const response = await send({
+                profile,
+                account,
+                request,
+                init,
+                conversation,
+                log,
+                slots: slotsFor(account),
+                nonces: dpopNonces,
+              })
               if (response.status !== 401 || attempt > 0) return response
-              const refreshed = await refreshLocked(account, { force: true })
+              const refreshed = await refreshLocked(account, { force: true, signal: init?.signal })
               if (!refreshed.ok) return response
               account = refreshed.account
               await discard(response)
-              // The refused attempt's slot is already back (send releases it
-              // for a non-2xx answer); the retry takes a fresh one for the
-              // account whose token was just renewed.
             }
           },
         }
@@ -751,8 +747,11 @@ async function exchangeRefresh(profile, refreshToken, privateJwk, signal, nonces
         }
       }
       if (!res.ok || !body?.access_token) {
-        const expired = res.status === 400 || res.status === 401
         const code = typeof body?.error === "string" ? body.error : `HTTP ${res.status}`
+        // Only an OAuth error naming a dead grant means the account must sign
+        // in again. A bare 400/401 or a transient provider error is retryable
+        // by Magpie and must not mark a valid refresh token as expired.
+        const expired = ["invalid_grant", "invalid_token", "access_denied"].includes(code)
         if (debugEnabled()) console.log(`[${PROVIDER}] token exchange HTTP ${res.status}, ${code}`)
         return { ok: false, expired, error: `${profile.serviceName} 登录过期了（${code}）` }
       }
@@ -840,28 +839,69 @@ function accountOf(idToken) {
 // account turn so the run holds one of the account's slots, and that turn
 // released when the reply is over. A turn that is never released is what
 // turns into `429 All runs are busy`.
-async function send({ profile, account, request, init, conversation, log, onDone, nonces }) {
+async function send({ profile, account, request, init, conversation, log, slots, nonces }) {
   let last
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    last = await sendOnce({ profile, account, request, init, conversation, onDone, nonces })
-    if (!retryable(last)) return last
-    if (attempt === MAX_ATTEMPTS) return last
-    const waitMs = await retryDelay(last, attempt)
-    log?.("info", `HTTP ${last.status}, retrying in ${Math.round(waitMs)}ms`)
-    await discard(last)
+    const rawRelease = await slots.acquire()
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      rawRelease()
+    }
+    let issued
+    try {
+      last = await sendOnce({
+        profile,
+        account,
+        request,
+        init,
+        conversation,
+        onDone: release,
+        nonces,
+      })
+      issued = last
+    } catch (error) {
+      release()
+      throw error
+    }
+    if (!retryable(issued)) return issued
+    if (attempt === MAX_ATTEMPTS) return issued
+    // For a plain non-2xx reply sendOnce already called release() after
+    // releasing the turn. For an unwrapped envelope retry, cancelling the
+    // body below runs the turn release and then release(), so the local slot
+    // is not handed to another caller before the server turn is released.
+    const waitMs = await retryDelay(issued, attempt)
+    log?.("info", `HTTP ${issued.status}, retrying in ${Math.round(waitMs)}ms`)
+    await discard(issued)
     await sleep(waitMs, init?.signal)
   }
   return last
 }
 
 async function sendOnce({ profile, account, request, init, conversation, onDone, nonces }) {
-  const url = typeof request === "string" ? request : (request?.url ?? String(request))
+  const url =
+    typeof request === "string"
+      ? request
+      : request instanceof URL
+        ? request.href
+        : typeof request?.url === "string"
+          ? request.url
+          : String(request)
   const turn = randomUUID()
   const headers = new Headers(init?.headers)
   headers.delete("authorization")
   headers.delete("x-api-key")
   headers.delete("host")
   headers.delete("content-length")
+  // If the caller passed a Request instead of (url, init), keep its method,
+  // headers and abort signal; the SDK usually passes init.
+  if (request instanceof Request) {
+    init = { ...init, signal: init?.signal ?? request.signal, method: init?.method ?? request.method }
+    if (init.body === undefined && !["GET", "HEAD"].includes(String(init.method).toUpperCase())) {
+      init.body = await request.text()
+    }
+  }
   const access = accessOf(account)
   const profileHeaders = profile.headers
   const flags = profile.flags
@@ -890,24 +930,26 @@ async function sendOnce({ profile, account, request, init, conversation, onDone,
 
   let response
   try {
-    response = await fetch(url, { ...init, headers })
+    response = await fetch(url, { ...init, method: init?.method ?? "POST", headers })
     rememberNonce(url, privateJwk, response, nonces)
     rememberDpopServerTime(response, profile)
     if (response.status === 401) calibrateDpopClock(response, profile)
     if (await nonceChallenge(response)) {
       await discard(response)
       await sign()
-      response = await fetch(url, { ...init, headers })
+      response = await fetch(url, { ...init, method: init?.method ?? "POST", headers })
       rememberNonce(url, privateJwk, response, nonces)
       rememberDpopServerTime(response, profile)
       if (response.status === 401) calibrateDpopClock(response, profile)
+      // A DPoP nonce challenge consumed the first response; if the retried
+      // attempt is still not OK, release the turn before returning.
     }
   } catch (error) {
-    await releaseTurn(profile, account, turn)
+    await releaseTurn(profile, account, turn, nonces)
     throw error
   }
   if (!response.ok) {
-    await releaseTurn(profile, account, turn)
+    await releaseTurn(profile, account, turn, nonces)
     if (debugEnabled()) {
       console.log(
         JSON.stringify({
@@ -929,7 +971,7 @@ async function sendOnce({ profile, account, request, init, conversation, onDone,
     onDone?.()
     return response
   }
-  return unwrapEnvelope(await holdTurn({ profile, response, account, turn, onDone }), profile)
+  return unwrapEnvelope(await holdTurn({ profile, response, account, turn, onDone, nonces }), profile)
 }
 
 // 2026-12-28 rc.2043: a run that asked for inference progress answers with its
@@ -994,13 +1036,13 @@ async function unwrapEnvelope(response, profile) {
 // A live turn is renewed while the reply runs and released when it ends, so
 // the slot goes back either way — a finished reply, a cancelled one, a stream
 // that died.
-function holdTurn({ profile, response, account, turn, onDone }) {
+function holdTurn({ profile, response, account, turn, onDone, nonces }) {
   if (!response.body) {
-    void releaseTurn(profile, account, turn)
+    void releaseTurn(profile, account, turn, nonces)
     onDone?.()
     return response
   }
-  const timer = setInterval(() => void renewTurn(profile, account, turn), TURN_RENEW_MS)
+  const timer = setInterval(() => void renewTurn(profile, account, turn, nonces), TURN_RENEW_MS)
   timer.unref?.()
   let done = false
   const finish = () => {
@@ -1010,7 +1052,7 @@ function holdTurn({ profile, response, account, turn, onDone }) {
     // The slot goes back only after the service has been told this run ended:
     // it counts the run until then, so a request that starts on the
     // freed slot too early meets `429 All runs are busy`.
-    void releaseTurn(profile, account, turn).finally(() => onDone?.())
+    void releaseTurn(profile, account, turn, nonces).finally(() => onDone?.())
   }
   const body = response.body.pipeThrough(
     new TransformStream({
@@ -1028,18 +1070,19 @@ function holdTurn({ profile, response, account, turn, onDone }) {
   return new Response(body, { status: response.status, headers: response.headers })
 }
 
-async function renewTurn(profile, account, turn) {
-  await turnCall(profile, account, turn, "renew")
+async function renewTurn(profile, account, turn, nonces) {
+  await turnCall(profile, account, turn, "renew", nonces)
 }
 
-async function releaseTurn(profile, account, turn) {
-  await turnCall(profile, account, turn, "release")
+async function releaseTurn(profile, account, turn, nonces) {
+  await turnCall(profile, account, turn, "release", nonces)
 }
 
-async function turnCall(profile, account, turn, action) {
+async function turnCall(profile, account, turn, action, nonces) {
   try {
     const url = `${profile.api}${profile.turnPath}`
     const access = accessOf(account)
+    const privateJwk = dpopOf(account)
     const headers = {
       "content-type": "application/json",
       authorization: `DPoP ${access}`,
@@ -1047,14 +1090,26 @@ async function turnCall(profile, account, turn, action) {
       [profile.headers.surface]: profile.flags.surface,
       [profile.headers.machineIdentity]: machineIdentity(profile),
     }
-    headers.dpop = await dpopProof(dpopOf(account), "POST", url, access)
-    const res = await fetch(url, {
+    const sign = async () => {
+      headers.dpop = await dpopProof(privateJwk, "POST", url, access, nonceOf(url, privateJwk, nonces))
+    }
+    const send = () => fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify({ turn, action }),
       signal: AbortSignal.timeout(5_000),
     })
+    await sign()
+    let res = await send()
+    rememberNonce(url, privateJwk, res, nonces)
     rememberDpopServerTime(res, profile)
+    if (await nonceChallenge(res)) {
+      await discard(res)
+      await sign()
+      res = await send()
+      rememberNonce(url, privateJwk, res, nonces)
+      rememberDpopServerTime(res, profile)
+    }
     await res.body?.cancel?.()
   } catch {
     /* a turn that cannot be released expires on its own */
@@ -1145,6 +1200,8 @@ const CONTEXT_LIMIT_KEYS = [
   "max_context_tokens",
   "maxInputTokens",
   "max_input_tokens",
+  "inputTokens",
+  "input_tokens",
   "inputContext",
   "input_context",
   "inputContextWindow",
@@ -1201,13 +1258,32 @@ function modelLimitsOf(entry, seed) {
   return { context, output }
 }
 
+const MODALITIES = ["text", "audio", "image", "video", "pdf"]
+
 function seedModelOf(id, seed, limits = modelLimitsOf({}, seed)) {
+  const inputs = new Set(["text", "image"])
+  // `config` static models are read in the older shape (`tool_call`,
+  // `modalities` lists); `provider.models` entries are read in the OpenCode
+  // Model shape (`capabilities.toolcall` and explicit modality booleans).
+  // Missing capability booleans make Magpie guess from models.dev, so write
+  // both shapes explicitly.
   return {
     id,
     name: seed?.name ?? id,
     limit: limits,
     tool_call: true,
-    modalities: { input: ["text", "image"] },
+    toolcall: true,
+    attachment: true,
+    reasoning: false,
+    modalities: { input: ["text", "image"], output: ["text"] },
+    capabilities: {
+      toolcall: true,
+      attachment: true,
+      reasoning: false,
+      interleaved: false,
+      input: Object.fromEntries(MODALITIES.map((key) => [key, inputs.has(key)])),
+      output: Object.fromEntries(MODALITIES.map((key) => [key, key === "text"])),
+    },
     free: true,
     ...(seed?.tag ? { tag: seed.tag } : {}),
   }

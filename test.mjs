@@ -293,6 +293,13 @@ await check("the funded list and the region-locked models are both listed", asyn
   assert.equal(models.regional.limit.output, 64000, "a live max_output_tokens overrides the seed")
   assert.equal(models.dynamic.limit.context, 262144, "nested live limits are used")
   assert.equal(models.dynamic.limit.output, 16384, "nested live output limits are used")
+  assert.equal(models.free.capabilities.toolcall, true)
+  assert.equal(models.free.capabilities.attachment, true)
+  assert.equal(models.free.capabilities.reasoning, false)
+  assert.equal(models.free.capabilities.input.image, true)
+  assert.equal(models.free.capabilities.input.audio, false)
+  assert.equal(models.free.capabilities.output.text, true)
+  assert.equal(models.free.capabilities.output.image, false)
   state.modelLimits = []
 })
 
