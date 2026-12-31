@@ -47,11 +47,11 @@ export const DEFAULT_PROTOCOL = {
   },
   "conversationPrefix": "ses_freecode_chat_",
   "turnIdPrefix": "msg_",
-  "deviceLabel": "Desktop",
+  "deviceLabel": "Free Code",
   "deviceLabels": {
-    "darwin": "Desktop on macOS",
-    "win32": "Desktop on Windows",
-    "linux": "Desktop on Linux"
+    "darwin": "Free Code on macOS",
+    "win32": "Free Code on Windows",
+    "linux": "Free Code on Linux"
   },
   "installation": {
     "dir": "freecode",

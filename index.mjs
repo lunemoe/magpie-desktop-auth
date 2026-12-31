@@ -12,10 +12,10 @@
 //   provider.models  the account's funded models
 
 import { createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto"
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
-import { arch, cpus, homedir, hostname, networkInterfaces, platform, release, totalmem } from "node:os"
-import { join } from "node:path"
+import { arch, cpus, homedir, hostname, networkInterfaces, platform, release, totalmem, type as osType } from "node:os"
+import { basename, join } from "node:path"
 import { normalizeProfile } from "./profile.mjs"
 import { DEFAULT_PROTOCOL } from "./protocol.mjs"
 
@@ -523,9 +523,11 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
 export default { id: PROVIDER, server: DesktopAuthPlugin }
 
 export const _internal = {
+  deviceBundle,
   dpopProof,
   machineIdentity,
   modelLimitsOf,
+  normalizeDeviceSnapshot,
   shapeDesktopRequestBody,
   signInResult,
   readDesktopSession,
@@ -1284,13 +1286,14 @@ async function discard(response) {
 
 function clientHeaders(profile) {
   const headers = profile.headers
+  const device = importedDevice(profile)
   return {
     "user-agent": profile.userAgent,
     [headers.version]: profile.clientVersion,
-    [headers.platform]: platform(),
-    [headers.architecture]: arch(),
-    [headers.deviceLabel]: deviceLabel(profile),
-    [headers.timezone]: timeZone(),
+    [headers.platform]: device?.platform ?? platform(),
+    [headers.architecture]: device?.arch ?? arch(),
+    [headers.deviceLabel]: device?.deviceLabel ?? deviceLabel(profile),
+    [headers.timezone]: device?.timezone ?? timeZone(),
     [headers.installation]: installationId(profile),
   }
 }
@@ -1479,11 +1482,71 @@ function timeZone() {
   }
 }
 
+function pluginStateDir() {
+  if (process.env.MAGPIE_DESKTOP_AUTH_STATE_DIR) return process.env.MAGPIE_DESKTOP_AUTH_STATE_DIR
+  return platform() === "win32"
+    ? join(process.env.APPDATA ?? homedir(), "magpie-desktop-auth")
+    : join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "magpie-desktop-auth")
+}
+
+const importedDeviceCache = new Map()
+
+function validMachineIdentity(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) return false
+  try {
+    const decoded = JSON.parse(Buffer.from(value, "base64url").toString("utf8"))
+    return decoded?.v === IDENTITY_VERSION && /^[A-Za-z0-9_-]{43}$/.test(decoded?.f ?? "")
+  } catch {
+    return false
+  }
+}
+
+// An identity exported from the official desktop app can be dropped at
+// <state dir>/desktop-device.json (or MAGPIE_DESKTOP_AUTH_DEVICE_FILE). It
+// carries the verified device's machine identity, installation id and
+// platform labels so another host can present the same verified device.
+function importedDevice(profile) {
+  const file = process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE || join(pluginStateDir(), "desktop-device.json")
+  let stat
+  try {
+    stat = statSync(file)
+  } catch {
+    return null
+  }
+  const cacheKey = `${file}\0${stat.mtimeMs}\0${stat.size}\0${profile.installation.pattern}`
+  if (importedDeviceCache.has(cacheKey)) return importedDeviceCache.get(cacheKey)
+  let device = null
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"))
+    const installationPattern = new RegExp(profile.installation.pattern)
+    if (
+      validMachineIdentity(raw?.machineIdentity) &&
+      typeof raw?.installationId === "string" &&
+      installationPattern.test(raw.installationId)
+    ) {
+      device = {
+        machineIdentity: raw.machineIdentity,
+        installationId: raw.installationId,
+        platform: ["win32", "darwin", "linux"].includes(raw.platform) ? raw.platform : undefined,
+        arch: typeof raw.arch === "string" && raw.arch ? raw.arch : undefined,
+        deviceLabel: typeof raw.deviceLabel === "string" && raw.deviceLabel ? raw.deviceLabel : undefined,
+        timezone: typeof raw.timezone === "string" && raw.timezone ? raw.timezone : undefined,
+      }
+    }
+  } catch {
+    device = null
+  }
+  importedDeviceCache.set(cacheKey, device)
+  return device
+}
+
 // The app keeps its installation id in a file it writes on first run; without
 // one, a stable id derived from the machine keeps the same value every run.
 let cachedInstallation
 let cachedInstallationKey
 function installationId(profile) {
+  const imported = importedDevice(profile)
+  if (imported?.installationId) return imported.installationId
   const settings = profile.installation
   const cacheKey = `${settings.dir}\0${settings.file}\0${settings.prefix}\0${settings.pattern}\0${settings.salt}`
   if (cachedInstallation && cachedInstallationKey === cacheKey) return cachedInstallation
@@ -1501,6 +1564,19 @@ function installationId(profile) {
   cachedInstallation = `${settings.prefix}${createHash("sha256").update(`${settings.salt}${machineIdentity(profile)}`).digest("hex")}`
   cachedInstallationKey = cacheKey
   return cachedInstallation
+}
+
+function deviceBundle(profile) {
+  const imported = importedDevice(profile)
+  return {
+    version: 1,
+    platform: imported?.platform ?? platform(),
+    arch: imported?.arch ?? arch(),
+    deviceLabel: imported?.deviceLabel ?? deviceLabel(profile),
+    timezone: imported?.timezone ?? timeZone(),
+    installationId: installationId(profile),
+    machineIdentity: machineIdentity(profile),
+  }
 }
 
 async function getJson(profile, account, url, signal, nonces) {
@@ -1596,17 +1672,78 @@ const GENERIC_UUIDS = [
 let cachedIdentity
 let cachedIdentitySalt
 
+const DEVICE_PLACEHOLDER =
+  /^(unknown|none|null|default string|to be filled by o\.e\.m\.?|not specified|not applicable|n\/a|system serial number|system product name|0+)$/i
+
+function normalizeDeviceText(value) {
+  const text = typeof value === "string" ? value.trim().replace(/\s+/g, " ") : ""
+  return !text || DEVICE_PLACEHOLDER.test(text) ? "" : text
+}
+
+function normalizeDeviceUuid(value) {
+  const text = normalizeDeviceText(value)
+  const hex = text.replace(/-/g, "").toLowerCase()
+  if (/^([\da-f]{2})\1{15}$/.test(hex) || GENERIC_UUIDS.includes(hex)) return ""
+  return text
+}
+
+// Mirrors the desktop app's vGe() normalization byte-for-byte: trimmed and
+// collapsed strings, placeholder values removed, UUID/MAC validation, and
+// duplicate MACs removed. The fingerprint covers the normalized snapshot.
+function normalizeDeviceSnapshot(raw) {
+  const text = normalizeDeviceText
+  const macs = [
+    ...new Set(
+      (Array.isArray(raw?.network?.macAddresses) ? raw.network.macAddresses : [])
+        .map((value) => text(value))
+        .filter(Boolean),
+    ),
+  ].sort()
+  return {
+    machineId: text(raw?.machineId),
+    system: {
+      manufacturer: text(raw?.system?.manufacturer),
+      model: text(raw?.system?.model),
+      serial: text(raw?.system?.serial),
+      uuid: normalizeDeviceUuid(raw?.system?.uuid),
+    },
+    cpu: {
+      manufacturer: text(raw?.cpu?.manufacturer),
+      brand: text(raw?.cpu?.brand),
+      cores: nonNegative(raw?.cpu?.cores),
+      physicalCores: nonNegative(raw?.cpu?.physicalCores),
+    },
+    os: {
+      platform: text(raw?.os?.platform),
+      distro: text(raw?.os?.distro),
+      arch: text(raw?.os?.arch),
+      hostname: text(raw?.os?.hostname),
+    },
+    runtime: {
+      nodeVersion: text(raw?.runtime?.nodeVersion),
+      platform: text(raw?.runtime?.platform),
+      arch: text(raw?.runtime?.arch),
+      shell: text(raw?.runtime?.shell),
+      cpuCount: nonNegative(raw?.runtime?.cpuCount),
+      memoryBucketGiB: nonNegative(raw?.runtime?.memoryBucketGiB),
+    },
+    network: {
+      macAddresses: macs,
+      interfaceCount: nonNegative(raw?.network?.interfaceCount),
+    },
+  }
+}
+
 function machineIdentity(profile) {
+  const imported = importedDevice(profile)
+  if (imported?.machineIdentity) return imported.machineIdentity
   const salt = profile.salts.machineFingerprint
   if (cachedIdentity && cachedIdentitySalt === salt) return cachedIdentity
-  const stateDir = process.env.MAGPIE_DESKTOP_AUTH_STATE_DIR
-    || (platform() === "win32"
-      ? join(process.env.APPDATA ?? homedir(), "magpie-desktop-auth")
-      : join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "magpie-desktop-auth"))
+  const stateDir = pluginStateDir()
   const stateFile = join(stateDir, `identity-${sha256(salt).slice(0, 12)}.json`)
   try {
     const saved = JSON.parse(readFileSync(stateFile, "utf8"))
-    if (saved?.salt === salt && typeof saved?.identity === "string" && saved.identity) {
+    if (saved?.format === 2 && saved?.salt === salt && validMachineIdentity(saved?.identity)) {
       cachedIdentity = saved.identity
       cachedIdentitySalt = salt
       return cachedIdentity
@@ -1614,7 +1751,7 @@ function machineIdentity(profile) {
   } catch {
     /* first run */
   }
-  const snapshot = hardwareSnapshot()
+  const snapshot = normalizeDeviceSnapshot(hardwareSnapshot())
   const strong = [snapshot.machineId, snapshot.system?.uuid].filter(Boolean)
   const quality = strong.length > 0 ? "strong" : snapshot.network.macAddresses.length > 0 ? "medium" : "weak"
   const components = compactObject({
@@ -1644,7 +1781,7 @@ function machineIdentity(profile) {
   ).toString("base64url")
   try {
     mkdirSync(stateDir, { recursive: true })
-    writeFileSync(stateFile, JSON.stringify({ salt, identity: cachedIdentity }), { mode: 0o600 })
+    writeFileSync(stateFile, JSON.stringify({ format: 2, salt, identity: cachedIdentity }), { mode: 0o600 })
   } catch {
     /* read-only home: identity still stays stable within this process */
   }
@@ -1665,18 +1802,26 @@ function hardwareSnapshot() {
     machineId: info.machineId,
     system: info.system,
     cpu: {
-      manufacturer: info.cpu.manufacturer || "",
+      manufacturer: info.cpu.manufacturer || cpuManufacturerFallback(processors[0]?.model),
       brand: info.cpu.brand || processors[0]?.model || "",
       cores: info.cpu.cores || processors.length,
       physicalCores: info.cpu.physicalCores || processors.length,
     },
-    os: { platform: platform(), distro: info.os.distro, arch: arch(), hostname: hostname() },
+    os: { platform: platform(), distro: info.os.distro || `${osType()} ${release()}`, arch: arch(), hostname: hostname() },
     runtime: {
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      shell: basename(process.env.SHELL || process.env.ComSpec || ""),
       cpuCount: processors.length,
       memoryBucketGiB: memoryBucket(totalmem()),
     },
-    network: { macAddresses: macs.slice(0, 8), interfaceCount: Object.keys(nics).length },
+    network: { macAddresses: macs, interfaceCount: Object.keys(nics).length },
   }
+}
+
+function cpuManufacturerFallback(brand = "") {
+  return /apple/i.test(brand) ? "Apple Inc." : /intel/i.test(brand) ? "Intel" : /amd/i.test(brand) ? "AMD" : ""
 }
 
 function emptyHardware() {
@@ -1744,7 +1889,7 @@ function windowsHardware(base) {
       cores: nonNegative(cs.Cores),
       physicalCores: nonNegative(cs.PhysicalCores),
     },
-    os: { distro: `win32 ${release()}` },
+    os: { distro: `Windows ${release()}` },
   }
 }
 
@@ -1785,15 +1930,19 @@ function macHardware(base) {
 
 function linuxHardware(base) {
   const machineId = readFirst(["/etc/machine-id", "/var/lib/dbus/machine-id"])
+  const manufacturer = readFirst(["/sys/class/dmi/id/sys_vendor"])
+  const model = readFirst(["/sys/class/dmi/id/product_name"])
+  const serial = readFirst(["/sys/class/dmi/id/product_serial"])
+  const uuid = readFirst(["/sys/class/dmi/id/product_uuid"])
   const distro = readFirst(["/etc/os-release"])
     .split("\n")
     .find((line) => line.startsWith("PRETTY_NAME="))
     ?.slice("PRETTY_NAME=".length)
-    .replace(/^['"]|['"]$/g, "") ?? `${platform()} ${release()}`
+    .replace(/^['"]|['"]$/g, "") ?? ""
   return {
     ...base,
     machineId,
-    system: { ...base.system },
+    system: { manufacturer, model, serial, uuid },
     cpu: { ...base.cpu },
     os: { distro },
   }

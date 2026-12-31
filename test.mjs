@@ -8,6 +8,9 @@
 
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { DesktopAuthPlugin, _internal } from "./index.mjs"
 import { testProfile } from "./test-profile.mjs"
 
@@ -465,6 +468,70 @@ await check("the machine identity is stable and well-formed", async () => {
   assert.equal(decoded.v, 1)
   assert.match(decoded.f, /^[A-Za-z0-9_-]{43}$/)
   assert.ok(["strong", "medium", "weak"].includes(decoded.q))
+})
+
+await check("device snapshot normalization filters placeholders and deduplicates MACs", async () => {
+  const snapshot = _internal.normalizeDeviceSnapshot({
+    machineId: "  1234-ABCD  ",
+    system: {
+      manufacturer: "  Dell   Inc. ",
+      model: "To be filled by O.E.M.",
+      serial: "Default string",
+      uuid: "00000000-0000-0000-0000-000000000000",
+    },
+    cpu: { manufacturer: "", brand: " AMD Ryzen   5 5500 ", cores: "12", physicalCores: 6 },
+    os: { platform: "win32", distro: " Windows  10.0.26300 ", arch: "x64", hostname: " DESKTOP-1 " },
+    runtime: { nodeVersion: "v24.22.0", platform: "win32", arch: "x64", shell: "cmd.exe", cpuCount: 12, memoryBucketGiB: 16 },
+    network: {
+      macAddresses: ["aa:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:ff", "11:22:33:44:55:66"],
+      interfaceCount: 3,
+    },
+  })
+  assert.equal(snapshot.machineId, "1234-ABCD")
+  assert.equal(snapshot.system.manufacturer, "Dell Inc.")
+  assert.equal(snapshot.system.model, "")
+  assert.equal(snapshot.system.serial, "")
+  assert.equal(snapshot.system.uuid, "")
+  assert.equal(snapshot.cpu.brand, "AMD Ryzen 5 5500")
+  assert.equal(snapshot.cpu.cores, 12)
+  assert.equal(snapshot.os.distro, "Windows 10.0.26300")
+  assert.deepEqual(snapshot.network.macAddresses, ["11:22:33:44:55:66", "aa:bb:cc:dd:ee:ff"])
+})
+
+await check("an exported desktop device bundle overrides identity and headers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "desktop-device-test-"))
+  const file = join(dir, "desktop-device.json")
+  const identity = Buffer.from(
+    JSON.stringify({ v: 1, f: "A".repeat(43), q: "strong", c: {} }),
+    "utf8",
+  ).toString("base64url")
+  const installationId = `ai_${"b".repeat(64)}`
+  writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      platform: "win32",
+      arch: "x64",
+      deviceLabel: "Free Code on Windows",
+      timezone: "Asia/Shanghai",
+      installationId,
+      machineIdentity: identity,
+    }),
+  )
+  const previous = process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE
+  process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE = file
+  try {
+    const bundle = _internal.deviceBundle(profile)
+    assert.equal(bundle.machineIdentity, identity)
+    assert.equal(bundle.installationId, installationId)
+    assert.equal(bundle.platform, "win32")
+    assert.equal(bundle.deviceLabel, "Free Code on Windows")
+    assert.equal(bundle.timezone, "Asia/Shanghai")
+  } finally {
+    if (previous === undefined) delete process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE
+    else process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE = previous
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 await check("sign-in identifies the account when the token response has no id_token", async () => {

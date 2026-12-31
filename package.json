@@ -1,6 +1,6 @@
 {
   "name": "magpie-desktop-auth",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "description": "Desktop authorization bridge for Magpie: browser sign-in, DPoP, quota-aware multi-account routing and built-in protocol support. Ready to install without extra configuration.",
   "type": "module",
   "main": "./index.mjs",
@@ -8,6 +8,7 @@
     "index.mjs",
     "profile.mjs",
     "protocol.mjs",
+    "export-desktop-device.mjs",
     "test.mjs",
     "test-multi.mjs",
     "test-protocol.mjs",
@@ -26,7 +27,8 @@
   ],
   "license": "LicenseRef-MITNC-1.0",
   "scripts": {
-    "test": "node test.mjs && node test-multi.mjs && node test-protocol.mjs"
+    "test": "node test.mjs && node test-multi.mjs && node test-protocol.mjs",
+    "export-device": "node export-desktop-device.mjs"
   },
   "engines": {
     "node": ">=20"

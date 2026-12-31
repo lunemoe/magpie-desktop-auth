@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.7.0
+
+- 设备身份算法改为与官方桌面端（Electron）逐字节一致：按桌面端规则归一化硬件字段、过滤占位序列号/UUID、去重排序 MAC、使用 `Windows <release>` 分布串，并在快照中纳入桌面端相同的运行时字段。
+- 新增 `export-desktop-device.mjs`：在 Windows 上自动通过已安装的桌面端 Electron 运行时（Node 24.22.0）计算并导出已验证设备身份包 `desktop-device.json`（含 `machineIdentity`、`installationId`、平台标签与时区）；`--install` 会写入本机插件状态目录。
+- 插件新增设备身份包读取：默认读取 `<配置目录>/magpie-desktop-auth/desktop-device.json`，也可用 `MAGPIE_DESKTOP_AUTH_DEVICE_FILE` 指定；读取后所有账号请求统一发送该设备的机器身份、安装号、平台、架构、设备标签与时区，便于在 Linux 主机（如 us-03）上复用已通过设备校验的桌面端设备身份。
+- 本机身份持久化格式升级为 v2，旧版由错误快照算出的缓存身份会自动作废并重算；新增设备快照归一化与身份包覆盖测试。
+
 ## 0.6.3
 
 - 稳定设备身份：`machineIdentity` 不再把 `runtime.nodeVersion`、`shell` 等随 Node/Bun 运行时或会话变化的字段算入指纹，并将生成的身份持久化到用户配置目录，避免重启、升级或 VPN 网卡变化导致设备身份漂移而触发 `403 device_verification_required`。
