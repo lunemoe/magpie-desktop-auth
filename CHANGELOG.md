@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.6.3
+
+- 稳定设备身份：`machineIdentity` 不再把 `runtime.nodeVersion`、`shell` 等随 Node/Bun 运行时或会话变化的字段算入指纹，并将生成的身份持久化到用户配置目录，避免重启、升级或 VPN 网卡变化导致设备身份漂移而触发 `403 device_verification_required`。
+- 推理遇到 `403 device_verification_required`（couldn't verify this device）时，用同一份设备身份调用 `get-session` 登记设备并自动重试一次；`get-session` 等只读接口也携带 `x-freecode-surface: desktop`。
+- `provider.models` 只展示账号实时 `funded-models` 返回的可用模型；内置种子模型仅作为登录前或列表获取失败时的兜底，不再展示账号不可用的 `muse-ember` / `gemini-neon`。
+- 新增设备校验登记重试回归测试；真实账号验证 `free` 请求 200 成功，返回的模型列表只包含账号可用项。
+
 ## 0.6.2
 
 - 适配桌面端 `rc.2047` / `rc.2049` 推理门禁：客户端版本升至 `0.1.0-rc.2049`，推理请求补发 `x-freecode-desktop-funded-catalog: 1`。

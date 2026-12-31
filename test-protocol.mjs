@@ -56,6 +56,7 @@ const state = {
   peer429Count: 0,
   tokenFailure: "",
   tokenStatus: 400,
+  deviceRegistered: false,
   slotHits: [],
   retry429Sent: false,
   turns: [],
@@ -98,6 +99,11 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { active: parsed.action !== "release" })
   }
 
+  if (url.pathname === "/api/auth/get-session") {
+    state.deviceRegistered = true
+    return json(res, 200, { user: { id: "protocol@example.com" } })
+  }
+
   if (url.pathname !== "/api/workspace/inference/v1/messages") {
     return json(res, 404, { error: "no route" })
   }
@@ -106,6 +112,20 @@ const server = createServer(async (req, res) => {
   state.lastTurn = req.headers[profile.headers.accountTurn]
   state.lastMethod = req.method
   state.lastRequestBody = body
+
+  if (state.scenario === "device-verify" && !state.deviceRegistered) {
+    const head = statusLine(403, [["content-type", "application/json"]])
+    res.writeHead(200, { "content-type": ENVELOPE_TYPE })
+    res.end(
+      head +
+        JSON.stringify({
+          type: "error",
+          code: "device_verification_required",
+          message: "couldn't verify this device right now",
+        }),
+    )
+    return
+  }
 
   if (state.scenario === "slot-held") {
     state.slotHits.push(req.headers.authorization)
@@ -350,6 +370,15 @@ await check("a Request object input keeps its method and body", async () => {
   assert.equal((await response.json()).id, "msg_envelope")
   assert.equal(state.lastMethod, "POST")
   assert.match(state.lastRequestBody, /"model":"free"/)
+})
+
+await check("a 403 device_verification_required registers via get-session and retries", async () => {
+  state.scenario = "device-verify"
+  state.deviceRegistered = false
+  const response = await infer()
+  assert.equal(response.status, 200)
+  assert.equal(state.deviceRegistered, true, "get-session registered the device")
+  assert.equal((await response.json()).id, "msg_envelope")
 })
 
 console.log(failures === 0 ? "\nall protocol checks passed" : `\n${failures} protocol check(s) failed`)

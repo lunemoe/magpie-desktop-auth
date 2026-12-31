@@ -12,9 +12,9 @@
 //   provider.models  the account's funded models
 
 import { createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
-import { arch, cpus, hostname, networkInterfaces, platform, release, totalmem } from "node:os"
+import { arch, cpus, homedir, hostname, networkInterfaces, platform, release, totalmem } from "node:os"
 import { join } from "node:path"
 import { normalizeProfile } from "./profile.mjs"
 import { DEFAULT_PROTOCOL } from "./protocol.mjs"
@@ -481,10 +481,9 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
           const listed = Array.isArray(body?.models) ? body.models : []
           if (listed.length === 0) return provider.models
 
-          // The account's own list, then seed models funded everywhere else:
-          // they stay listed with their region note when a seed provides one.
+          // Only list models the account's live catalog actually offers; seed
+          // models are the pre-login / fetch-failure fallback, not extra rows.
           const models = {}
-          for (const [id, seed] of Object.entries(profile.seedModels)) models[id] = seedModelOf(id, seed)
           for (const entry of listed) {
             if (typeof entry?.id !== "string" || entry.id.trim() === "") continue
             const id = entry.id.trim()
@@ -495,7 +494,7 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
               name: typeof entry.label === "string" && entry.label !== "" ? entry.label : (seed.name ?? id),
             }
           }
-          return models
+          return Object.keys(models).length ? models : provider.models
         } catch (error) {
           log("warn", `funded models: ${messageOf(error)}`)
           return provider.models
@@ -842,7 +841,9 @@ function accountOf(idToken) {
 // turns into `429 All runs are busy`.
 async function send({ profile, account, request, init, conversation, log, slots, nonces }) {
   let last
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+  let deviceHealed = false
+  let attempt = 1
+  while (attempt <= MAX_ATTEMPTS) {
     const rawRelease = await slots.acquire()
     let released = false
     const release = () => {
@@ -866,7 +867,17 @@ async function send({ profile, account, request, init, conversation, log, slots,
       release()
       throw error
     }
-    if (!retryable(issued)) return issued
+    if (!retryable(issued)) {
+      // 403 device_verification_required: register this device through
+      // get-session (same identity headers) and retry once.
+      if (issued.status === 403 && !deviceHealed && (await isDeviceVerification(issued))) {
+        deviceHealed = true
+        await discard(issued)
+        await registerDevice(profile, account, nonces)
+        continue
+      }
+      return issued
+    }
     if (attempt === MAX_ATTEMPTS) return issued
     // For a plain non-2xx reply sendOnce already called release() after
     // releasing the turn. For an unwrapped envelope retry, cancelling the
@@ -876,8 +887,27 @@ async function send({ profile, account, request, init, conversation, log, slots,
     log?.("info", `HTTP ${issued.status}, retrying in ${Math.round(waitMs)}ms`)
     await discard(issued)
     await sleep(waitMs, init?.signal)
+    attempt += 1
   }
   return last
+}
+
+async function isDeviceVerification(response) {
+  try {
+    const text = await response.clone().text()
+    return /device_verification_required|couldn['’]t verify this device/i.test(text)
+  } catch {
+    return false
+  }
+}
+
+async function registerDevice(profile, account, nonces) {
+  try {
+    await getJson(profile, account, `${profile.api}${profile.sessionPath}`, undefined, nonces)
+    return true
+  } catch {
+    return false
+  }
 }
 
 async function sendOnce({ profile, account, request, init, conversation, onDone, nonces }) {
@@ -1482,6 +1512,7 @@ async function getJson(profile, account, url, signal, nonces) {
     accept: "application/json",
     ...clientHeaders(profile),
     [profileHeaders.machineIdentity]: await machineIdentity(profile),
+    [profileHeaders.surface]: profile.flags.surface,
   }
   const sign = async () => {
     headers.dpop = await dpopProof(privateJwk, "GET", url, access, nonceOf(url, privateJwk, nonces))
@@ -1568,6 +1599,21 @@ let cachedIdentitySalt
 function machineIdentity(profile) {
   const salt = profile.salts.machineFingerprint
   if (cachedIdentity && cachedIdentitySalt === salt) return cachedIdentity
+  const stateDir = process.env.MAGPIE_DESKTOP_AUTH_STATE_DIR
+    || (platform() === "win32"
+      ? join(process.env.APPDATA ?? homedir(), "magpie-desktop-auth")
+      : join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "magpie-desktop-auth"))
+  const stateFile = join(stateDir, `identity-${sha256(salt).slice(0, 12)}.json`)
+  try {
+    const saved = JSON.parse(readFileSync(stateFile, "utf8"))
+    if (saved?.salt === salt && typeof saved?.identity === "string" && saved.identity) {
+      cachedIdentity = saved.identity
+      cachedIdentitySalt = salt
+      return cachedIdentity
+    }
+  } catch {
+    /* first run */
+  }
   const snapshot = hardwareSnapshot()
   const strong = [snapshot.machineId, snapshot.system?.uuid].filter(Boolean)
   const quality = strong.length > 0 ? "strong" : snapshot.network.macAddresses.length > 0 ? "medium" : "weak"
@@ -1596,6 +1642,12 @@ function machineIdentity(profile) {
     JSON.stringify({ v: IDENTITY_VERSION, f: fingerprint, q: quality, c: components }),
     "utf8",
   ).toString("base64url")
+  try {
+    mkdirSync(stateDir, { recursive: true })
+    writeFileSync(stateFile, JSON.stringify({ salt, identity: cachedIdentity }), { mode: 0o600 })
+  } catch {
+    /* read-only home: identity still stays stable within this process */
+  }
   cachedIdentitySalt = salt
   return cachedIdentity
 }
@@ -1620,10 +1672,6 @@ function hardwareSnapshot() {
     },
     os: { platform: platform(), distro: info.os.distro, arch: arch(), hostname: hostname() },
     runtime: {
-      nodeVersion: process.version,
-      platform: process.platform,
-      arch: process.arch,
-      shell: shellName(),
       cpuCount: processors.length,
       memoryBucketGiB: memoryBucket(totalmem()),
     },

@@ -276,15 +276,16 @@ await check("sign-in asks for a device code, then finishes by itself", async () 
   assert.equal(state.rejectedDpopClocks, 0, "no proof was sent with the skewed system clock")
 })
 
-await check("the funded list and the region-locked models are both listed", async () => {
+await check("only models from the account's live funded list are exposed", async () => {
   const provider = { models: { free: { id: "free", name: "seed" } } }
   state.modelLimits = [
     { id: "regional", label: "Acme Regional", context_window: "1m", max_output_tokens: "64k" },
     { id: "dynamic", label: "Acme Dynamic", limit: { context: 262144, output: 16384 } },
   ]
   const models = await plugin.provider.models(provider, { auth: signedIn })
-  // Seed models stay listed with their profile-supplied region note.
-  assert.deepEqual(Object.keys(models).sort(), ["dynamic", "foreign", "free", "regional"])
+  // Seed models not present in the live list must not be offered.
+  assert.deepEqual(Object.keys(models).sort(), ["dynamic", "free", "regional"])
+  assert.equal(models.foreign, undefined, "a seed model missing from the live list is hidden")
   assert.equal(models.free.name, "Acme Free Workspace")
   assert.equal(models.regional.free, true)
   assert.equal(models.regional.tag, "需海外网络")
