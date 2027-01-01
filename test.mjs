@@ -47,6 +47,7 @@ const state = {
   serverTimeSyncs: 0,
   exposeServerTime: true,
   modelLimits: [],
+  authMachineHeaders: [],
   rejectedDpopClocks: 0,
   deviceProofServerNow: 0,
 }
@@ -92,6 +93,7 @@ const server = createServer((req, res) => {
     if (url.pathname === "/api/auth/device/code") {
       if (checkDpopClock(req, res)) return
       state.deviceDpop = req.headers.dpop
+      state.authMachineHeaders.push(req.headers[profile.headers.machineIdentity])
       state.deviceProofServerNow = serverNow()
       return json(res, 200, {
         device_code: "dc_test",
@@ -106,6 +108,7 @@ const server = createServer((req, res) => {
     if (url.pathname === "/oauth/token") {
       if (checkDpopClock(req, res)) return
       const form = new URLSearchParams(body)
+      state.authMachineHeaders.push(req.headers[profile.headers.machineIdentity])
       state.lastDpop = req.headers.dpop
       if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
         state.polled += 1
@@ -162,6 +165,7 @@ const server = createServer((req, res) => {
 
     if (url.pathname === "/api/auth/get-session") {
       state.lastAuth = req.headers.authorization
+      state.authMachineHeaders.push(req.headers[profile.headers.machineIdentity])
       if (!state.omitIdToken) return json(res, 404, { error: "no route" })
       return json(res, 200, {
         user: { id: "user_from_session", email: "session@example.com" },
@@ -260,6 +264,12 @@ await check("sign-in asks for a device code, then finishes by itself", async () 
   assert.match(started.instructions, /TESTCODE/)
 
   signedIn = await started.callback(undefined, {})
+  const expectedIdentity = _internal.machineIdentity(profile)
+  assert.ok(state.authMachineHeaders.length >= 3, "device code, token and get-session all sent the machine identity")
+  assert.ok(
+    state.authMachineHeaders.every((value) => value === expectedIdentity),
+    "every authentication request registered the same device identity",
+  )
   assert.equal(signedIn.type, "success")
   assert.equal(signedIn.access, validAccess())
   assert.equal(signedIn.refresh, validRefresh())

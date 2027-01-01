@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.7.1
+
+- 登录链路补齐设备身份：`requestDeviceCode`、`waitForGrant`（轮询令牌）与 `exchangeRefresh` 现在都携带 `x-freecode-machine-identity`（此前只有安装号），与官方桌面端登录请求一致；真实服务已验证携带机器身份的 device-code 申请正常通过。
+- 登录成功后始终调用一次 `get-session`（即使 id_token 已带账号信息），用同一设备身份完成设备登记，不再只在缺少账号信息时才请求。
+- 明确设备校验规则：服务端校验 `x-freecode-machine-identity` 中 `c.os_machine` 是否等于该账号在官方桌面端登记过的设备标识哈希。纯浏览器登录在已登记机器上可直接通过；若账号从未在桌面端登录过，仍需在任意一台桌面端登录一次，再用 `export-desktop-device.mjs` 把设备身份包复制到其他主机（如 us-03），无需在目标主机安装桌面端。
+
 ## 0.7.0
 
 - 设备身份算法改为与官方桌面端（Electron）逐字节一致：按桌面端规则归一化硬件字段、过滤占位序列号/UUID、去重排序 MAC、使用 `Windows <release>` 分布串，并在快照中纳入桌面端相同的运行时字段。

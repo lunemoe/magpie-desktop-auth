@@ -548,6 +548,7 @@ async function requestDeviceCode(profile, nonces) {
     "content-type": "application/json",
     accept: "application/json",
     ...clientHeaders(profile),
+    [profile.headers.machineIdentity]: machineIdentity(profile),
   }
   let res
   let body
@@ -634,6 +635,7 @@ async function waitForGrant(profile, device, { signal, startedAt, nonces, privat
   const baseHeaders = {
     "content-type": "application/x-www-form-urlencoded",
     ...clientHeaders(profile),
+    [profile.headers.machineIdentity]: machineIdentity(profile),
   }
   let skewOffset = clockSkewMs
   let retriedAfterTimeSync = false
@@ -715,6 +717,7 @@ async function exchangeRefresh(profile, refreshToken, privateJwk, signal, nonces
     const baseHeaders = {
       "content-type": "application/x-www-form-urlencoded",
       ...clientHeaders(profile),
+      [profile.headers.machineIdentity]: machineIdentity(profile),
     }
     const deadline = combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS))
     let skewOffset = clockSkewMs
@@ -790,9 +793,11 @@ function signInResult(tokens, privateJwk) {
 }
 
 async function withIdentity(profile, tokens, { signal, nonces } = {}) {
-  if (tokens.accountId && tokens.email) return tokens
   if (!tokens.access || !tokens.dpop?.d) return tokens
   try {
+    // Always call get-session after sign-in: besides reading the account, it
+    // registers this device's machine identity with the account so inference
+    // does not need a separately logged-in desktop app.
     const body = await getJson(
       profile,
       { access: tokens.access, dpop: tokens.dpop },
@@ -803,7 +808,6 @@ async function withIdentity(profile, tokens, { signal, nonces } = {}) {
     const user = body?.user
     const accountId = typeof user?.id === "string" && user.id ? user.id : undefined
     const email = typeof user?.email === "string" && user.email ? user.email : undefined
-    if (!accountId && !email) return tokens
     return {
       ...tokens,
       ...(accountId ? { accountId } : {}),
