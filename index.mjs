@@ -523,6 +523,7 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
 export default { id: PROVIDER, server: DesktopAuthPlugin }
 
 export const _internal = {
+  buildMachineIdentity,
   deviceBundle,
   dpopProof,
   machineIdentity,
@@ -530,6 +531,7 @@ export const _internal = {
   normalizeDeviceSnapshot,
   shapeDesktopRequestBody,
   signInResult,
+  validMachineIdentity,
   readDesktopSession,
 }
 
@@ -611,7 +613,7 @@ function authErrorMessage(profile, response, body) {
     SIGN_IN_REQUIRED:
       `这个登录还没有对应的 ${name} 账号。请先打开 ${help} 完成注册和首次设置，再重新登录。`,
     device_verification_required:
-      `${name} 无法验证这台设备。请先确认插件已更新到 0.7.1 或更高版本，然后重新运行 magpie plugin logout desktop-auth 与 magpie plugin login desktop-auth，让新令牌在登录时绑定当前设备身份（无需安装官方桌面端）；如果仍失败，可把 desktop-device.json 放到插件配置目录后重试。`,
+      `${name} 无法验证这台设备。请先确认插件已更新到 0.7.4 或更高版本，然后重新运行 magpie plugin logout desktop-auth 与 magpie plugin login desktop-auth，让新令牌在登录时绑定当前设备身份（无需安装官方桌面端）；如果仍失败，可把 desktop-device.json 放到插件配置目录后重试。`,
     account_blocked:
       `这个 ${name} 账号当前被限制使用，请联系服务提供方支持；插件无法绕过账号限制。`,
     vpn_blocked:
@@ -1495,11 +1497,16 @@ function pluginStateDir() {
 
 const importedDeviceCache = new Map()
 
-function validMachineIdentity(value) {
+function validMachineIdentity(value, { requireOsMachine = false } = {}) {
   if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) return false
   try {
     const decoded = JSON.parse(Buffer.from(value, "base64url").toString("utf8"))
-    return decoded?.v === IDENTITY_VERSION && /^[A-Za-z0-9_-]{43}$/.test(decoded?.f ?? "")
+    const hasOsMachine = /^[A-Za-z0-9_-]{43}$/.test(decoded?.c?.os_machine ?? "")
+    return (
+      decoded?.v === IDENTITY_VERSION &&
+      /^[A-Za-z0-9_-]{43}$/.test(decoded?.f ?? "") &&
+      (!requireOsMachine || hasOsMachine)
+    )
   } catch {
     return false
   }
@@ -1524,7 +1531,7 @@ function importedDevice(profile) {
     const raw = JSON.parse(readFileSync(file, "utf8"))
     const installationPattern = new RegExp(profile.installation.pattern)
     if (
-      validMachineIdentity(raw?.machineIdentity) &&
+      validMachineIdentity(raw?.machineIdentity, { requireOsMachine: true }) &&
       typeof raw?.installationId === "string" &&
       installationPattern.test(raw.installationId)
     ) {
@@ -1745,9 +1752,14 @@ function machineIdentity(profile) {
   if (cachedIdentity && cachedIdentitySalt === salt) return cachedIdentity
   const stateDir = pluginStateDir()
   const stateFile = join(stateDir, `identity-${sha256(salt).slice(0, 12)}.json`)
+  let saved
   try {
-    const saved = JSON.parse(readFileSync(stateFile, "utf8"))
-    if (saved?.format === 2 && saved?.salt === salt && validMachineIdentity(saved?.identity)) {
+    saved = JSON.parse(readFileSync(stateFile, "utf8"))
+    if (
+      saved?.format === 2 &&
+      saved?.salt === salt &&
+      validMachineIdentity(saved?.identity, { requireOsMachine: true })
+    ) {
       cachedIdentity = saved.identity
       cachedIdentitySalt = salt
       return cachedIdentity
@@ -1755,7 +1767,36 @@ function machineIdentity(profile) {
   } catch {
     /* first run */
   }
-  const snapshot = normalizeDeviceSnapshot(hardwareSnapshot())
+  const built = buildMachineIdentity(profile, hardwareSnapshot(), saved?.machineId)
+  cachedIdentity = built.identity
+  try {
+    mkdirSync(stateDir, { recursive: true })
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        format: 2,
+        salt,
+        identity: cachedIdentity,
+        ...(built.syntheticMachineId ? { machineId: built.syntheticMachineId } : {}),
+      }),
+      { mode: 0o600 },
+    )
+  } catch {
+    /* read-only home: identity still stays stable within this process */
+  }
+  cachedIdentitySalt = salt
+  return cachedIdentity
+}
+
+function buildMachineIdentity(profile, rawSnapshot, savedMachineId) {
+  const snapshot = normalizeDeviceSnapshot(rawSnapshot)
+  let syntheticMachineId = ""
+  if (!snapshot.machineId) {
+    // Containers often have no /etc/machine-id or DMI files. The service still
+    // requires c.os_machine, so keep a generated machine id stable on disk.
+    syntheticMachineId = normalizeDeviceText(savedMachineId) || randomUUID()
+    snapshot.machineId = syntheticMachineId
+  }
   const strong = [snapshot.machineId, snapshot.system?.uuid].filter(Boolean)
   const quality = strong.length > 0 ? "strong" : snapshot.network.macAddresses.length > 0 ? "medium" : "weak"
   const components = compactObject({
@@ -1778,19 +1819,12 @@ function machineIdentity(profile) {
     ),
     mac: snapshot.network.macAddresses.slice(0, 8).map((value) => componentHash("mac", value, profile)),
   })
-  const fingerprint = sha256(`${salt}${IDENTITY_VERSION}\0${stableJson(snapshot)}`)
-  cachedIdentity = Buffer.from(
+  const fingerprint = sha256(`${profile.salts.machineFingerprint}${IDENTITY_VERSION}\0${stableJson(snapshot)}`)
+  const identity = Buffer.from(
     JSON.stringify({ v: IDENTITY_VERSION, f: fingerprint, q: quality, c: components }),
     "utf8",
   ).toString("base64url")
-  try {
-    mkdirSync(stateDir, { recursive: true })
-    writeFileSync(stateFile, JSON.stringify({ format: 2, salt, identity: cachedIdentity }), { mode: 0o600 })
-  } catch {
-    /* read-only home: identity still stays stable within this process */
-  }
-  cachedIdentitySalt = salt
-  return cachedIdentity
+  return { identity, syntheticMachineId }
 }
 
 function hardwareSnapshot() {

@@ -7,8 +7,9 @@
 // plugin's own options, and a sign-in finished the way a browser approval does.
 
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { createServer } from "node:http"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DesktopAuthPlugin, _internal } from "./index.mjs"
@@ -477,7 +478,82 @@ await check("the machine identity is stable and well-formed", async () => {
   const decoded = JSON.parse(Buffer.from(first, "base64url").toString())
   assert.equal(decoded.v, 1)
   assert.match(decoded.f, /^[A-Za-z0-9_-]{43}$/)
+  assert.match(decoded.c.os_machine, /^[A-Za-z0-9_-]{43}$/)
   assert.ok(["strong", "medium", "weak"].includes(decoded.q))
+})
+
+await check("a machine identity without a hardware machine id still carries os_machine", async () => {
+  const snapshot = {
+    machineId: "",
+    system: { manufacturer: "", model: "", serial: "", uuid: "" },
+    cpu: { manufacturer: "", brand: "", cores: 2, physicalCores: 2 },
+    os: { platform: "linux", distro: "Debian", arch: "x64", hostname: "container" },
+    runtime: { nodeVersion: "v24.22.0", platform: "linux", arch: "x64", shell: "sh", cpuCount: 2, memoryBucketGiB: 2 },
+    network: { macAddresses: ["02:42:ac:11:00:02"], interfaceCount: 1 },
+  }
+  const first = _internal.buildMachineIdentity(profile, snapshot)
+  const decoded = JSON.parse(Buffer.from(first.identity, "base64url").toString())
+  assert.match(decoded.c.os_machine, /^[A-Za-z0-9_-]{43}$/)
+  assert.equal(decoded.q, "strong")
+  assert.ok(first.syntheticMachineId)
+  assert.equal(_internal.validMachineIdentity(first.identity, { requireOsMachine: true }), true)
+
+  const repeated = _internal.buildMachineIdentity(profile, snapshot, first.syntheticMachineId)
+  assert.equal(repeated.identity, first.identity)
+  assert.equal(repeated.syntheticMachineId, first.syntheticMachineId)
+
+  const legacy = Buffer.from(
+    JSON.stringify({ v: 1, f: "A".repeat(43), q: "medium", c: { hostname: "B".repeat(43) } }),
+    "utf8",
+  ).toString("base64url")
+  assert.equal(_internal.validMachineIdentity(legacy), true)
+  assert.equal(_internal.validMachineIdentity(legacy, { requireOsMachine: true }), false)
+})
+
+await check("a saved identity without os_machine is rebuilt and stays stable across processes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "desktop-identity-test-"))
+  const script = [
+    'import { writeFileSync } from "node:fs"',
+    'import { join } from "node:path"',
+    'import { createHash } from "node:crypto"',
+    'import { pathToFileURL } from "node:url"',
+    'const root = pathToFileURL(process.cwd() + "/").href',
+    'const { _internal } = await import(root + "index.mjs")',
+    'const { testProfile } = await import(root + "test-profile.mjs")',
+    'const profile = testProfile("http://127.0.0.1:1")',
+    'const salt = profile.salts.machineFingerprint',
+    'const file = join(process.env.STATE_DIR, "identity-" + createHash("sha256").update(salt).digest("base64url").slice(0, 12) + ".json")',
+    'if (process.env.SEED_STALE === "1") {',
+    '  const stale = Buffer.from(JSON.stringify({ v: 1, f: "A".repeat(43), q: "medium", c: { hostname: "B".repeat(43) } }), "utf8").toString("base64url")',
+    '  writeFileSync(file, JSON.stringify({ format: 2, salt, identity: stale }))',
+    '}',
+    'console.log(_internal.machineIdentity(profile))',
+  ].join("\n")
+  const run = (seedStale) =>
+    execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        STATE_DIR: dir,
+        SEED_STALE: seedStale ? "1" : "0",
+        MAGPIE_DESKTOP_AUTH_STATE_DIR: dir,
+        MAGPIE_DESKTOP_AUTH_DEVICE_FILE: join(dir, "missing-device.json"),
+      },
+      encoding: "utf8",
+    }).trim()
+  try {
+    const first = run(true)
+    const decoded = JSON.parse(Buffer.from(first, "base64url").toString())
+    assert.match(decoded.c.os_machine, /^[A-Za-z0-9_-]{43}$/)
+    const entries = readdirSync(dir)
+    const identityFile = entries.find((name) => name.startsWith("identity-"))
+    assert.ok(identityFile, `identity file missing; state dir contains: ${entries.join(", ") || "(empty)"}`)
+    const saved = JSON.parse(readFileSync(join(dir, identityFile), "utf8"))
+    assert.equal(saved.identity, first)
+    assert.equal(run(false), first, "the generated machine id keeps the identity stable on later runs")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 await check("device snapshot normalization filters placeholders and deduplicates MACs", async () => {
@@ -512,7 +588,7 @@ await check("an exported desktop device bundle overrides identity and headers", 
   const dir = mkdtempSync(join(tmpdir(), "desktop-device-test-"))
   const file = join(dir, "desktop-device.json")
   const identity = Buffer.from(
-    JSON.stringify({ v: 1, f: "A".repeat(43), q: "strong", c: {} }),
+    JSON.stringify({ v: 1, f: "A".repeat(43), q: "strong", c: { os_machine: "C".repeat(43) } }),
     "utf8",
   ).toString("base64url")
   const installationId = `ai_${"b".repeat(64)}`
