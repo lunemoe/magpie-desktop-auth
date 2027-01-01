@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.7.2
+
+- 设备校验失败（`device_verification_required`）的登录错误提示改为明确引导：先更新插件并重新 `logout` / `login`，让新令牌在登录时携带设备身份；仍失败时使用 `desktop-device.json`。
+- 文档补充说明：升级到 0.7.1 后，旧登录令牌没有绑定设备身份，必须重新登录一次才能生效；`us-03` 的解决顺序为更新 → 重登 → 测试 → 仍失败再用设备身份包。
+
 ## 0.7.1
 
 - 登录链路补齐设备身份：`requestDeviceCode`、`waitForGrant`（轮询令牌）与 `exchangeRefresh` 现在都携带 `x-freecode-machine-identity`（此前只有安装号），与官方桌面端登录请求一致；真实服务已验证携带机器身份的 device-code 申请正常通过。
