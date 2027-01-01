@@ -153,6 +153,7 @@ const server = createServer((req, res) => {
     if (url.pathname === "/api/workspace/funded-models") {
       state.lastAuth = req.headers.authorization
       state.lastDpop = req.headers.dpop
+      state.lastFundedHeaders = req.headers
       if (req.headers.authorization !== `DPoP ${validAccess()}`) return json(res, 401, { error: "unauthorized" })
       return json(res, 200, {
         models: [
@@ -297,6 +298,11 @@ await check("only models from the account's live funded list are exposed", async
     { id: "dynamic", label: "Acme Dynamic", limit: { context: 262144, output: 16384 } },
   ]
   const models = await plugin.provider.models(provider, { auth: signedIn })
+  assert.equal(
+    state.lastFundedHeaders[profile.headers.emberFallback],
+    profile.flags.emberFallback,
+    "the live catalog request asks for the desktop ember fallback models",
+  )
   // Seed models not present in the live list must not be offered.
   assert.deepEqual(Object.keys(models).sort(), ["dynamic", "free", "regional"])
   assert.equal(models.foreign, undefined, "a seed model missing from the live list is hidden")

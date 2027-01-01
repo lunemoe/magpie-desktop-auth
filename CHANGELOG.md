@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.7.5
+
+- 修复模型列表只显示 `free` 的问题：读取实时 `funded-models` 时现在会像官方桌面端一样携带 `x-freecode-ember-fallback-v1: 1`。同一账号不带该头只返回 `free`，带上后返回 `free`（DeepSeek 4.1 Flash）与 `muse-ember`（Muse Ember 1.1），并把 `defaultModel` 设为 `muse-ember`。
+- 新增回归测试，确认实时模型目录请求携带桌面端的 Ember fallback 头。
+- 真实账号验证：插件模型列表返回 `free` 与 `muse-ember`，`free` 推理返回 200。
+
 ## 0.7.4
 
 - 修复容器环境无法通过设备校验的问题：精简容器里通常没有 `/etc/machine-id` 和 DMI 文件，插件原先算不出 `c.os_machine`，并把缺少该组件的旧身份文件当作有效身份复用，导致登录成功但推理返回 `403 device_verification_required`。现在硬件机器标识缺失时会生成一个随机 UUID 并持久化到身份文件，保证 `os_machine` 始终存在且跨进程稳定。

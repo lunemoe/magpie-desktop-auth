@@ -470,13 +470,17 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
           }
           let body
           try {
-            body = await getJson(profile, account, `${api}${profile.fundedModelsPath}`, undefined, dpopNonces)
+            body = await getJson(profile, account, `${api}${profile.fundedModelsPath}`, undefined, dpopNonces, {
+              [profile.headers.emberFallback]: profile.flags.emberFallback,
+            })
           } catch (error) {
             if (error?.status !== 401) throw error
             const refreshed = await refreshLocked(account, { force: true, signal: options?.signal })
             if (!refreshed.ok) throw error
             account = refreshed.account
-            body = await getJson(profile, account, `${api}${profile.fundedModelsPath}`, undefined, dpopNonces)
+            body = await getJson(profile, account, `${api}${profile.fundedModelsPath}`, undefined, dpopNonces, {
+              [profile.headers.emberFallback]: profile.flags.emberFallback,
+            })
           }
           const listed = Array.isArray(body?.models) ? body.models : []
           if (listed.length === 0) return provider.models
@@ -1590,7 +1594,7 @@ function deviceBundle(profile) {
   }
 }
 
-async function getJson(profile, account, url, signal, nonces) {
+async function getJson(profile, account, url, signal, nonces, extraHeaders = {}) {
   const access = accessOf(account)
   const privateJwk = dpopOf(account)
   const profileHeaders = profile.headers
@@ -1600,6 +1604,7 @@ async function getJson(profile, account, url, signal, nonces) {
     ...clientHeaders(profile),
     [profileHeaders.machineIdentity]: await machineIdentity(profile),
     [profileHeaders.surface]: profile.flags.surface,
+    ...extraHeaders,
   }
   const sign = async () => {
     headers.dpop = await dpopProof(privateJwk, "GET", url, access, nonceOf(url, privateJwk, nonces))
