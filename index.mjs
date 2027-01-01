@@ -24,6 +24,10 @@ const TURN_RENEW_MS = 45_000
 const MAX_ATTEMPTS = 5
 const MAX_BACKOFF_MS = 20_000
 const MAX_RETRY_AFTER_MS = 120_000
+const SAVE_TIMEOUT_MS = 8_000
+const SLOT_STATUS_TTL_MS = 60_000
+const SLOT_STATUS_FAILURE_TTL_MS = 10_000
+const VALID_SLOT_LIMITS = new Set([2, 3, 4, 5, 6, 10])
 // Keep the queue per account: one busy account must not hold every other
 // signed-in account behind it.
 const RUN_SLOTS = 2
@@ -151,6 +155,43 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
     }
     return slots
   }
+  const slotStatus = new Map()
+  const slotStatusPending = new Map()
+  // The service reports the account's task limit separately from the local
+  // queue. Refresh it in the background; a failure keeps the last known limit.
+  const refreshSlotLimit = async (account) => {
+    if (!profile.slotStatusPath) return
+    const key = accountSlotKey(account)
+    const cached = slotStatus.get(key)
+    const now = Date.now()
+    const ttl = cached?.ok ? SLOT_STATUS_TTL_MS : SLOT_STATUS_FAILURE_TTL_MS
+    if (cached && now - cached.at < ttl) return
+    let pending = slotStatusPending.get(key)
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const body = await getJson(profile, account, `${api}${profile.slotStatusPath}`, undefined, dpopNonces, {
+            [profile.headers.slotLimits]: "1",
+          })
+          const limit = Number(body?.limit)
+          if (VALID_SLOT_LIMITS.has(limit)) {
+            slotsFor(account).setLimit(limit)
+            slotStatus.set(key, { at: Date.now(), ok: true, limit })
+            if (debugEnabled()) console.log(`[${PROVIDER}] slot limit: ${limit}`)
+          } else {
+            slotStatus.set(key, { at: Date.now(), ok: false })
+          }
+        } catch (error) {
+          slotStatus.set(key, { at: Date.now(), ok: false })
+          if (debugEnabled()) console.log(`[${PROVIDER}] slot status: ${messageOf(error)}`)
+        } finally {
+          slotStatusPending.delete(key)
+        }
+      })()
+      slotStatusPending.set(key, pending)
+    }
+    await pending
+  }
   // A refresh token the service has already spent, and what it gave back. A save
   // that failed must not make the next call spend the old token again: that is
   // what signs an account out when the vendor rotates refresh tokens.
@@ -227,7 +268,11 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
     // A failed save is not a failed refresh: the new pair is kept in memory
     // above and saved again on the next call, instead of spending the old
     // refresh token twice.
-    await save(next)
+    try {
+      await withAbort(save(next), AbortSignal.timeout(SAVE_TIMEOUT_MS))
+    } catch (error) {
+      log("warn", `could not save the renewed sign-in: ${messageOf(error)}`)
+    }
     if (signal?.aborted) return { ok: false, aborted: true, error: "登录续期被取消" }
     return { ok: true, account: next }
   }
@@ -447,6 +492,7 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
             request = normalized.request
             init = normalized.init
             let account = await getAuth()
+            void refreshSlotLimit(account)
             const conversation = conversationOf(init?.headers, profile)
             for (let attempt = 0; ; attempt += 1) {
               // send() takes a fresh per-account slot for every attempt,
@@ -477,6 +523,7 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
       id: PROVIDER,
       async models(provider, { auth: account } = {}) {
         if (!accessOf(account)) return provider.models
+        void refreshSlotLimit(account)
         try {
           if (expiredSoon(account)) {
             const refreshed = await refreshLocked(account, { signal: options?.signal })
@@ -543,6 +590,7 @@ export default { id: PROVIDER, server: DesktopAuthPlugin }
 
 export const _internal = {
   buildMachineIdentity,
+  createSlots,
   deviceBundle,
   dpopProof,
   machineIdentity,
@@ -885,12 +933,15 @@ async function send({ profile, account, request, init, conversation, log, slots,
   let last
   let deviceHealed = false
   let attempt = 1
+  let currentModel = requestModelOf(init)
+  let requestInit = init
+  let neonToken = currentModel === "gemini-neon" ? "1" : undefined
+  let neonRetried = false
   // Ember fallback headers belong to Muse requests only. Keep one turn id
   // across this request's retries so the service can associate them.
-  const emberTurnId =
-    requestModelOf(init) === "muse-ember" ? `${profile.turnIdPrefix}${randomUUID()}` : undefined
+  const emberTurnId = currentModel === "muse-ember" ? `${profile.turnIdPrefix}${randomUUID()}` : undefined
   while (attempt <= MAX_ATTEMPTS) {
-    const rawRelease = await slots.acquire(init?.signal)
+    const rawRelease = await slots.acquire(requestInit?.signal)
     let released = false
     const release = () => {
       if (released) return
@@ -903,11 +954,12 @@ async function send({ profile, account, request, init, conversation, log, slots,
         profile,
         account,
         request,
-        init,
+        init: requestInit,
         conversation,
         onDone: release,
         nonces,
         emberTurnId,
+        neonToken,
       })
       issued = last
     } catch (error) {
@@ -926,6 +978,22 @@ async function send({ profile, account, request, init, conversation, log, slots,
       return issued
     }
     if (attempt === MAX_ATTEMPTS) return issued
+    if (currentModel === "gemini-neon" && !neonRetried && issued.status === 504) {
+      const token = issued.headers.get(profile.headers.neonStepRetry)
+      if (token) {
+        neonRetried = true
+        neonToken = token
+        await discard(issued)
+        continue
+      }
+    }
+    if (currentModel === "muse-ember") {
+      const fallback = issued.headers.get(profile.headers.modelFallback)
+      if (fallback === "rate_limited" || fallback === "region_unavailable") {
+        currentModel = "free"
+        requestInit = withRequestBodyModel(requestInit, "free")
+      }
+    }
     // For a plain non-2xx reply sendOnce already called release() after
     // releasing the turn. For an unwrapped envelope retry, cancelling the
     // body below runs the turn release and then release(), so the local slot
@@ -933,7 +1001,7 @@ async function send({ profile, account, request, init, conversation, log, slots,
     const waitMs = await retryDelay(issued, attempt)
     log?.("info", `HTTP ${issued.status}, retrying in ${Math.round(waitMs)}ms`)
     await discard(issued)
-    await sleep(waitMs, init?.signal)
+    await sleep(waitMs, requestInit?.signal)
     attempt += 1
   }
   return last
@@ -957,7 +1025,7 @@ async function registerDevice(profile, account, nonces) {
   }
 }
 
-async function sendOnce({ profile, account, request, init, conversation, onDone, nonces, emberTurnId }) {
+async function sendOnce({ profile, account, request, init, conversation, onDone, nonces, emberTurnId, neonToken }) {
   const url =
     typeof request === "string"
       ? request
@@ -1004,6 +1072,7 @@ async function sendOnce({ profile, account, request, init, conversation, onDone,
     headers.set(profileHeaders.emberFallback, flags.emberFallback)
     headers.set(profileHeaders.emberTurnId, emberTurnId)
   }
+  if (neonToken) headers.set(profileHeaders.neonStepRetry, neonToken)
 
   const privateJwk = dpopOf(account)
   const sign = async () => {
@@ -1086,16 +1155,29 @@ function applyDesktopBodyInit(init) {
 
 function requestModelOf(init) {
   try {
-    const text =
-      typeof init?.body === "string"
-        ? init.body
-        : init?.body instanceof Uint8Array
-          ? new TextDecoder().decode(init.body)
-          : ""
+    const text = bodyText(init?.body)
     const payload = JSON.parse(text)
     return typeof payload?.model === "string" ? payload.model.replace(/^freecode\//, "") : ""
   } catch {
     return ""
+  }
+}
+
+function bodyText(body) {
+  if (typeof body === "string") return body
+  if (body instanceof Uint8Array) return new TextDecoder().decode(body)
+  if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body))
+  return ""
+}
+
+function withRequestBodyModel(init, model) {
+  try {
+    const payload = JSON.parse(bodyText(init?.body))
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return init
+    payload.model = model
+    return { ...init, body: JSON.stringify(payload) }
+  } catch {
+    return init
   }
 }
 
@@ -1389,9 +1471,18 @@ async function normalizeFetchInput(request, init) {
   if (body === undefined && !["GET", "HEAD"].includes(String(method).toUpperCase())) {
     body = await request.text()
   }
+  const inherited = {
+    redirect: request.redirect,
+    credentials: request.credentials,
+    cache: request.cache,
+    referrerPolicy: request.referrerPolicy,
+    integrity: request.integrity,
+    keepalive: request.keepalive,
+  }
   return {
     request: request.url,
     init: {
+      ...inherited,
       ...init,
       method,
       headers,
@@ -1537,9 +1628,10 @@ function seedModelOf(id, seed, limits = modelLimitsOf({}, seed)) {
 // exactly once — by a stream's end, or by an error on the way.
 function createSlots(limit) {
   let active = 0
+  let currentLimit = limit
   const waiting = []
   const next = () => {
-    while (active < limit && waiting.length > 0) {
+    while (active < currentLimit && waiting.length > 0) {
       const entry = waiting.shift()
       entry.cleanup?.()
       if (entry.signal?.aborted) continue
@@ -1555,7 +1647,7 @@ function createSlots(limit) {
       if (signal?.aborted) {
         return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
       }
-      if (active < limit) {
+      if (active < currentLimit) {
         active += 1
         return Promise.resolve(() => {
           active -= 1
@@ -1574,8 +1666,17 @@ function createSlots(limit) {
         waiting.push(entry)
       })
     },
+    setLimit(nextLimit) {
+      if (Number.isInteger(nextLimit) && nextLimit > 0) {
+        currentLimit = nextLimit
+        next()
+      }
+    },
     get active() {
       return active
+    },
+    get limit() {
+      return currentLimit
     },
     get queued() {
       return waiting.length
@@ -1893,7 +1994,12 @@ function machineIdentity(profile) {
   const built = buildMachineIdentity(profile, hardwareSnapshot(), saved?.machineId)
   cachedIdentity = built.identity
   try {
-    mkdirSync(stateDir, { recursive: true })
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+    try {
+      chmodSync(stateDir, 0o700)
+    } catch {
+      /* best effort on filesystems without POSIX modes */
+    }
     writePrivateStateFile(
       stateFile,
       JSON.stringify({

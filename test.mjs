@@ -681,6 +681,26 @@ await check("a desktop device bundle without os_machine is ignored", async () =>
   }
 })
 
+await check("the local slot gate can raise its limit without losing waiters", async () => {
+  const slots = _internal.createSlots(2)
+  const release1 = await slots.acquire()
+  const release2 = await slots.acquire()
+  let third
+  const pending = slots.acquire().then((release) => {
+    third = release
+    return release
+  })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(third, undefined)
+  slots.setLimit(4)
+  const release3 = await pending
+  assert.ok(release3)
+  release1()
+  release2()
+  release3()
+  assert.equal(slots.active, 0)
+})
+
 await check("sign-in identifies the account when the token response has no id_token", async () => {
   state.omitIdToken = true
   state.polled = 0

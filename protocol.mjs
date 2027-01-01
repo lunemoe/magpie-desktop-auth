@@ -14,6 +14,7 @@ export const DEFAULT_PROTOCOL = {
   "sessionPath": "/api/auth/get-session",
   "inferenceBase": "/api/workspace/inference/v1",
   "turnPath": "/api/workspace/account-slots/turn",
+  "slotStatusPath": "/api/workspace/account-slots/status",
   "clientVersion": "0.1.0-rc.2049",
   "userAgent": "opencode/latest/2.5.1/cli",
   "headers": {
@@ -34,6 +35,9 @@ export const DEFAULT_PROTOCOL = {
     "resumable": "x-freecode-resumable",
     "emberFallback": "x-freecode-ember-fallback-v1",
     "emberTurnId": "x-freecode-ember-turn-id",
+    "modelFallback": "x-freecode-model-fallback",
+    "neonStepRetry": "x-freecode-neon-step-retry",
+    "slotLimits": "x-freecode-slot-limits-v2",
     "desktopFundedCatalog": "x-freecode-desktop-funded-catalog",
     "requestId": "x-freecode-request-id"
   },

@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.9.0
+
+- 动态读取账号并发上限：后台调用 `/api/workspace/account-slots/status`（携带 `x-freecode-slot-limits-v2: 1`），按服务端 `limit` 调整本地槽位；成功缓存 60 秒、失败 10 秒后重试，默认仍为 2，状态接口失败不影响推理。`package.json` 的 `magpie.maxConcurrency` 提高到 10，让更高的账号上限真正生效。
+- 支持 Ember 模型回退响应头：Muse 请求收到 `rate_limited` 或 `region_unavailable` 时，下一次重试改用 `free`，并复用同一个 Ember turn id。
+- 支持 Gemini 超时重试：`gemini-neon` 首次请求携带 `x-freecode-neon-step-retry: 1`，遇到 504 且响应头给出 step token 时立即用该 token 重试一次。
+- 续期令牌保存增加独立 8 秒超时，不再因 Magpie 保存接口卡住而无限等待；`requestModelOf` 支持 ArrayBuffer 请求体；身份状态目录权限收紧为 `700`；`Request` 归一化保留 redirect/credentials/cache 等属性；导出脚本清理失败不再覆盖导出结果。
+- 新增本地槽位动态扩容、Muse Ember 回退和 Gemini 504 重试回归测试。
+
 ## 0.8.0
 
 - 修复 Muse Ember 无工具请求返回 `503 model_gateway_unavailable`：插件不再对 `muse-ember` 强制 `tool_choice: {type:"none"}`，保留桌面门禁要求的系统身份句与占位工具，同时允许模型正常回复。真实账号实测 `muse-ember` 与 `free` 均返回 200。

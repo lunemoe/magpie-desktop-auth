@@ -69,6 +69,11 @@ const state = {
   first429Sent: false,
   peer429Count: 0,
   requestRetryAttempts: 0,
+  emberFallbackSent: false,
+  emberFallbackReason: "rate_limited",
+  emberModels: [],
+  emberTurnIds: [],
+  neonHeaders: [],
   tokenFailure: "",
   tokenStatus: 400,
   deviceRegistered: false,
@@ -129,6 +134,40 @@ const server = createServer(async (req, res) => {
   state.lastMethod = req.method
   state.lastRequestBody = body
   state.lastCustomHeader = req.headers["x-custom-test"]
+
+  if (state.scenario === "ember-fallback") {
+    const payload = JSON.parse(body)
+    state.emberModels.push(payload.model)
+    state.emberTurnIds.push(req.headers[profile.headers.emberTurnId])
+    if (payload.model === "muse-ember" && !state.emberFallbackSent) {
+      state.emberFallbackSent = true
+      return json(
+        res,
+        429,
+        { type: "error", error: { message: "rate limited" } },
+        {
+          "retry-after": "0.05",
+          [profile.headers.modelFallback]: state.emberFallbackReason,
+        },
+      )
+    }
+  }
+
+  if (state.scenario === "neon-retry") {
+    state.neonHeaders.push(req.headers[profile.headers.neonStepRetry])
+    const token = "mdl_11111111-2222-4333-8444-555555555555"
+    if (req.headers[profile.headers.neonStepRetry] === "1") {
+      return json(
+        res,
+        504,
+        { type: "error", code: "model_gateway_timeout" },
+        {
+          [profile.headers.neonStepRetry]: token,
+          [profile.headers.requestId]: token,
+        },
+      )
+    }
+  }
 
   if (state.scenario === "device-verify" && !state.deviceRegistered) {
     const head = statusLine(403, [["content-type", "application/json"]])
@@ -445,6 +484,35 @@ await check("a Request object keeps its headers and body across a retry", async 
   assert.equal(state.requestRetryAttempts, 1, "the Request body was sent again after the 429")
   assert.equal(state.lastCustomHeader, "yes", "the Request headers survived the retry")
   assert.match(state.lastRequestBody, /"model":"free"/)
+})
+
+await check("an Ember fallback header switches the retry to free", async () => {
+  for (const reason of ["rate_limited", "region_unavailable"]) {
+    state.scenario = "ember-fallback"
+    state.emberFallbackSent = false
+    state.emberFallbackReason = reason
+    state.emberModels = []
+    state.emberTurnIds = []
+    const response = await infer({
+      body: JSON.stringify({ model: "muse-ember", max_tokens: 8, messages: [] }),
+    })
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).id, "msg_envelope")
+    assert.deepEqual(state.emberModels, ["muse-ember", "free"])
+    assert.ok(state.emberTurnIds[0], "the Muse request carried an ember turn id")
+    assert.equal(state.emberTurnIds[0], state.emberTurnIds[1], "the turn id survives the fallback retry")
+  }
+})
+
+await check("a Gemini 504 retries once with the server's step token", async () => {
+  state.scenario = "neon-retry"
+  state.neonHeaders = []
+  const response = await infer({
+    body: JSON.stringify({ model: "gemini-neon", max_tokens: 8, messages: [] }),
+  })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).id, "msg_envelope")
+  assert.deepEqual(state.neonHeaders, ["1", "mdl_11111111-2222-4333-8444-555555555555"])
 })
 
 await check("a 403 device_verification_required registers via get-session and retries", async () => {

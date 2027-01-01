@@ -52,6 +52,9 @@ function headersOf(value) {
     resumable: headerName(raw.resumable, "x-desktop-auth-resumable"),
     emberFallback: headerName(raw.emberFallback, "x-desktop-auth-fallback"),
     emberTurnId: headerName(raw.emberTurnId, "x-desktop-auth-turn-id"),
+    modelFallback: headerName(raw.modelFallback, "x-desktop-auth-model-fallback"),
+    neonStepRetry: headerName(raw.neonStepRetry, "x-desktop-auth-neon-step-retry"),
+    slotLimits: headerName(raw.slotLimits, "x-desktop-auth-slot-limits"),
     desktopFundedCatalog: headerName(raw.desktopFundedCatalog, "x-desktop-auth-funded-catalog"),
     requestId: headerName(raw.requestId, "x-desktop-auth-request-id"),
   }
@@ -84,6 +87,7 @@ export function normalizeProfile(input, { configured = undefined } = {}) {
     sessionPath: string(raw.sessionPath, ""),
     inferenceBase: string(raw.inferenceBase, ""),
     turnPath: string(raw.turnPath, ""),
+    slotStatusPath: string(raw.slotStatusPath, ""),
     clientVersion: string(raw.clientVersion, ""),
     userAgent: string(raw.userAgent, ""),
     headers,

@@ -74,7 +74,11 @@ try {
   else process.env.MAGPIE_DESKTOP_AUTH_STATE_DIR = previousStateDir
   if (previousDeviceFile === undefined) delete process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE
   else process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE = previousDeviceFile
-  rmSync(exportStateDir, { recursive: true, force: true })
+  try {
+    rmSync(exportStateDir, { recursive: true, force: true })
+  } catch {
+    /* cleanup must not hide the export result */
+  }
 }
 const installationFile = join(process.env.APPDATA ?? "", "freecode", "installation.json")
 if (process.platform === "win32" && !existsSync(installationFile)) {
