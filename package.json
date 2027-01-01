@@ -1,6 +1,6 @@
 {
   "name": "magpie-desktop-auth",
-  "version": "0.7.5",
+  "version": "0.8.0",
   "description": "Desktop authorization bridge for Magpie: browser sign-in, DPoP, quota-aware multi-account routing and built-in protocol support. Ready to install without extra configuration.",
   "type": "module",
   "main": "./index.mjs",
@@ -26,12 +26,20 @@
     "dpop"
   ],
   "license": "LicenseRef-MITNC-1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lunemoe/magpie-desktop-auth.git"
+  },
+  "homepage": "https://github.com/lunemoe/magpie-desktop-auth#readme",
+  "bugs": {
+    "url": "https://github.com/lunemoe/magpie-desktop-auth/issues"
+  },
   "scripts": {
     "test": "node test.mjs && node test-multi.mjs && node test-protocol.mjs",
     "export-device": "node export-desktop-device.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.3.0"
   },
   "magpie": {
     "name": "desktop-auth",

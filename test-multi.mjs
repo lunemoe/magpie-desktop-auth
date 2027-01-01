@@ -6,9 +6,23 @@
 
 import assert from "node:assert/strict"
 import { AsyncLocalStorage } from "node:async_hooks"
+import { mkdtempSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
-import { DesktopAuthPlugin } from "./index.mjs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { testProfile } from "./test-profile.mjs"
+
+const testStateDir = mkdtempSync(join(tmpdir(), "desktop-auth-multi-test-state-"))
+process.env.MAGPIE_DESKTOP_AUTH_STATE_DIR = testStateDir
+process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE = join(testStateDir, "desktop-device.json")
+process.on("exit", () => {
+  try {
+    rmSync(testStateDir, { recursive: true, force: true })
+  } catch {
+    /* best effort */
+  }
+})
+const { DesktopAuthPlugin } = await import("./index.mjs")
 
 let failures = 0
 async function check(name, fn) {
@@ -407,6 +421,24 @@ await check("two calls for one due account spend its refresh token once", async 
   assert.equal(first.windows[0].used, 10)
   assert.equal(second.windows[0].used, 10)
   assert.equal(state.refreshCalls.a, before + 1)
+})
+
+await check("cancelling one caller does not cancel the shared renewal", async () => {
+  const due = { ...store.get("a@example.com"), expires: Date.now() + 1000 }
+  store.set("a@example.com", due)
+  const before = state.refreshCalls.a
+  const controller = new AbortController()
+  const first = as("a@example.com", () =>
+    plugin.auth.usage(async () => store.get("a@example.com"), undefined, { signal: controller.signal }),
+  )
+  const second = as("a@example.com", () =>
+    plugin.auth.usage(async () => store.get("a@example.com")),
+  )
+  setTimeout(() => controller.abort(new Error("first caller cancelled")), 10)
+  const [firstResult, secondResult] = await Promise.all([first, second])
+  assert.equal(firstResult.error, "额度查询已取消")
+  assert.equal(secondResult.windows[0].used, 10, "the other caller still completed")
+  assert.equal(state.refreshCalls.a, before + 1, "the refresh token was spent once")
 })
 
 await check("a rotated token survives a failed save and is saved later", async () => {

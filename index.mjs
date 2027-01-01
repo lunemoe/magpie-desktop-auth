@@ -12,7 +12,7 @@
 //   provider.models  the account's funded models
 
 import { createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto"
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { arch, cpus, homedir, hostname, networkInterfaces, platform, release, totalmem, type as osType } from "node:os"
 import { basename, join } from "node:path"
@@ -23,6 +23,7 @@ const PROVIDER = "desktop-auth"
 const TURN_RENEW_MS = 45_000
 const MAX_ATTEMPTS = 5
 const MAX_BACKOFF_MS = 20_000
+const MAX_RETRY_AFTER_MS = 120_000
 // Keep the queue per account: one busy account must not hold every other
 // signed-in account behind it.
 const RUN_SLOTS = 2
@@ -80,14 +81,14 @@ async function syncDpopServerTime(profile, { signal, force = false } = {}) {
   if (!force && serverTimeCheckedAt > 0 && now - serverTimeCheckedAt < SERVER_TIME_TTL_MS) {
     return dpopClock !== undefined
   }
-  if (serverTimeSync) return serverTimeSync
+  if (serverTimeSync) return withAbort(serverTimeSync, signal)
   serverTimeSync = (async () => {
     const timeout = AbortSignal.timeout(SERVER_TIME_TIMEOUT_MS)
     try {
       const response = await fetch(`${profile.auth}${profile.serverTimePath}`, {
         method: "HEAD",
         headers: { accept: "application/json", "user-agent": profile.userAgent },
-        signal: combineSignals(signal, timeout),
+        signal: timeout,
         redirect: "error",
         cache: "no-store",
       })
@@ -103,10 +104,9 @@ async function syncDpopServerTime(profile, { signal, force = false } = {}) {
     } finally {
       serverTimeSync = undefined
     }
-    signal?.throwIfAborted()
     return dpopClock !== undefined
   })()
-  return serverTimeSync
+  return withAbort(serverTimeSync, signal)
 }
 
 function nextClockSkew(current) {
@@ -174,7 +174,9 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
     if (known) return { ok: true, tokens: known }
     let pending = renewing.get(spent)
     if (!pending) {
-      pending = exchangeRefresh(profile, spent, dpopOf(account), signal, dpopNonces)
+      // The shared exchange must not inherit one caller's cancellation: other
+      // callers waiting on the same refresh token still need its result.
+      pending = exchangeRefresh(profile, spent, dpopOf(account), undefined, dpopNonces)
         .then((result) => {
           if (result.ok) rememberRenewal(spent, result.tokens)
           return result
@@ -182,7 +184,7 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
         .finally(() => renewing.delete(spent))
       renewing.set(spent, pending)
     }
-    return pending
+    return withAbort(pending, signal)
   }
 
   const log = (level, message) => {
@@ -214,13 +216,19 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
   }
 
   const refreshNow = async (current, signal) => {
-    const result = await spendRefresh(current, signal)
+    let result
+    try {
+      result = await spendRefresh(current, signal)
+    } catch (error) {
+      return { ok: false, aborted: signal?.aborted === true, error: messageOf(error) }
+    }
     if (!result.ok) return { ok: false, expired: result.expired, error: result.error }
     const next = accountWith(current, result.tokens)
     // A failed save is not a failed refresh: the new pair is kept in memory
     // above and saved again on the next call, instead of spending the old
     // refresh token twice.
-    await save(next, signal)
+    await save(next)
+    if (signal?.aborted) return { ok: false, aborted: true, error: "登录续期被取消" }
     return { ok: true, account: next }
   }
 
@@ -342,7 +350,7 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
         // hook, so only the in-process single flight is needed here.
         const result = await spendRefresh(account)
         if (!result.ok) {
-          if (result.expired) throw Object.assign(new Error(`${profile.serviceName} 让重新登录`), { signIn: "expired" })
+          if (result.expired) throw Object.assign(new Error(`${profile.serviceName} 要求重新登录`), { signIn: "expired" })
           throw new Error(result.error)
         }
         return {
@@ -420,7 +428,10 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
           const user = account?.accountId ?? account?.metadata?.accountId ?? account?.email ?? account?.metadata?.email
           return { ...(typeof user === "string" && user ? { user } : {}), windows }
         } catch (error) {
-          if (signal?.aborted || budget.aborted || error?.name === "AbortError") {
+          if (signal?.aborted) {
+            return { windows: [], error: "额度查询已取消" }
+          }
+          if (budget.aborted || error?.name === "AbortError") {
             return { windows: [], error: "额度查询超时" }
           }
           log("warn", `usage: ${messageOf(error)}`)
@@ -432,6 +443,9 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
         return {
           baseURL: `${api}${profile.inferenceBase}`,
           fetch: async (request, init) => {
+            const normalized = await normalizeFetchInput(request, init)
+            request = normalized.request
+            init = normalized.init
             let account = await getAuth()
             const conversation = conversationOf(init?.headers, profile)
             for (let attempt = 0; ; attempt += 1) {
@@ -491,6 +505,7 @@ export const DesktopAuthPlugin = async (input = {}, options = {}) => {
           for (const entry of listed) {
             if (typeof entry?.id !== "string" || entry.id.trim() === "") continue
             const id = entry.id.trim()
+            if (!/^[a-z][a-z0-9-]{0,31}$/.test(id)) continue
             const seed = profile.seedModels[id] ?? {}
             const limits = modelLimitsOf(entry, seed)
             models[id] = {
@@ -627,15 +642,17 @@ function authErrorMessage(profile, response, body) {
     invalid_grant: deviceGrantError(profile),
     access_denied: "你在浏览器里拒绝了这次登录。",
     expired_token: "登录码过期了，重新点一次登录。",
+    client_update_required: `${name} 要求更新客户端版本。请更新插件后重试。`,
+    device_revoked: `${name} 的设备授权已失效，请重新登录。`,
   }
-  if (known[code]) return known[code]
+  if (Object.hasOwn(known, code)) return known[code]
   return `${name} 没给登录结果（HTTP ${response?.status ?? "?"}${code ? `, ${code}` : ""}）`
 }
 
 async function waitForGrant(profile, device, { signal, startedAt, nonces, privateJwk = device.privateJwk } = {}) {
   privateJwk ??= await newDpopKey()
   await syncDpopServerTime(profile, { signal })
-  const deadline = Date.now() + Math.min(device.expires_in ?? 900, 900) * 1000
+  const deadline = (startedAt ?? Date.now()) + Math.min(device.expires_in ?? 900, 900) * 1000
   let interval = Math.max(2, device.interval ?? 5) * 1000
   const url = `${profile.auth}${profile.tokenPath}`
   const baseHeaders = {
@@ -663,15 +680,27 @@ async function waitForGrant(profile, device, { signal, startedAt, nonces, privat
     for (let attempt = 0; ; attempt += 1) {
       const headers = { ...baseHeaders }
       headers.dpop = await dpopProof(privateJwk, "POST", url, undefined, nonceOf(url, privateJwk, nonces), skewOffset)
-      res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: form,
-        signal: combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS + 12_000)),
-      })
+      try {
+        res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: form,
+          signal: combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS + 12_000)),
+        })
+      } catch {
+        if (signal?.aborted) return { ok: false, error: "登录被取消了" }
+        break
+      }
       rememberNonce(url, privateJwk, res, nonces)
       rememberDpopServerTime(res, profile)
-      const body = await res.json().catch(() => undefined)
+      let body
+      try {
+        body = await res.json()
+      } catch {
+        if (signal?.aborted) return { ok: false, error: "登录被取消了" }
+        body = undefined
+      }
+      if (!body && (res.status === 429 || res.status >= 500)) break
       if (clockSkewError(body)) {
         await discard(res)
         if (attempt >= CLOCK_SKEW_OFFSETS_MS.length) {
@@ -692,6 +721,7 @@ async function waitForGrant(profile, device, { signal, startedAt, nonces, privat
         if (!dpopClock) clockSkewMs = skewOffset
         return { ok: true, tokens: tokensOf(body, privateJwk) }
       }
+      if (res.status === 429 || res.status >= 500) break
       if (attempt < 2 && nonceError(res, body)) continue
       if (code === "invalid_grant") {
         if (!retriedAfterTimeSync && !dpopClock) {
@@ -855,8 +885,12 @@ async function send({ profile, account, request, init, conversation, log, slots,
   let last
   let deviceHealed = false
   let attempt = 1
+  // Ember fallback headers belong to Muse requests only. Keep one turn id
+  // across this request's retries so the service can associate them.
+  const emberTurnId =
+    requestModelOf(init) === "muse-ember" ? `${profile.turnIdPrefix}${randomUUID()}` : undefined
   while (attempt <= MAX_ATTEMPTS) {
-    const rawRelease = await slots.acquire()
+    const rawRelease = await slots.acquire(init?.signal)
     let released = false
     const release = () => {
       if (released) return
@@ -873,6 +907,7 @@ async function send({ profile, account, request, init, conversation, log, slots,
         conversation,
         onDone: release,
         nonces,
+        emberTurnId,
       })
       issued = last
     } catch (error) {
@@ -922,7 +957,7 @@ async function registerDevice(profile, account, nonces) {
   }
 }
 
-async function sendOnce({ profile, account, request, init, conversation, onDone, nonces }) {
+async function sendOnce({ profile, account, request, init, conversation, onDone, nonces, emberTurnId }) {
   const url =
     typeof request === "string"
       ? request
@@ -964,9 +999,11 @@ async function sendOnce({ profile, account, request, init, conversation, onDone,
   headers.set(profileHeaders.inferenceProgress, flags.inferenceProgress)
   headers.set(profileHeaders.attention, flags.attention)
   headers.set(profileHeaders.resumable, flags.resumable)
-  headers.set(profileHeaders.emberFallback, flags.emberFallback)
   headers.set(profileHeaders.desktopFundedCatalog, flags.desktopFundedCatalog)
-  headers.set(profileHeaders.emberTurnId, `${profile.turnIdPrefix}${randomUUID()}`)
+  if (emberTurnId) {
+    headers.set(profileHeaders.emberFallback, flags.emberFallback)
+    headers.set(profileHeaders.emberTurnId, emberTurnId)
+  }
 
   const privateJwk = dpopOf(account)
   const sign = async () => {
@@ -1003,15 +1040,12 @@ async function sendOnce({ profile, account, request, init, conversation, onDone,
           debug: "request failed",
           status: response.status,
           requestId: response.headers.get(profileHeaders.requestId),
-          accessLength: accessOf(account).length,
+          hasAuthorization: Boolean(accessOf(account)),
           hasDpop: Boolean(dpopOf(account)?.d),
           hasTurn: Boolean(headers.get(profileHeaders.accountTurn)),
           hasInstallation: Boolean(headers.get(profileHeaders.installation)),
           hasIdentity: Boolean(headers.get(profileHeaders.machineIdentity)),
-          conversation: headers.get(profileHeaders.conversation),
-          sentDpopLength: (headers.get("dpop") ?? "").length,
-          authorizationHead: (headers.get("authorization") ?? "").slice(0, 12),
-          body: (await response.clone().text().catch(() => "")).slice(0, 200),
+          hasConversation: Boolean(headers.get(profileHeaders.conversation)),
         }),
       )
     }
@@ -1048,6 +1082,21 @@ function applyDesktopBodyInit(init) {
   }
   if (!shapeDesktopRequestBody(payload)) return init
   return { ...init, body: JSON.stringify(payload) }
+}
+
+function requestModelOf(init) {
+  try {
+    const text =
+      typeof init?.body === "string"
+        ? init.body
+        : init?.body instanceof Uint8Array
+          ? new TextDecoder().decode(init.body)
+          : ""
+    const payload = JSON.parse(text)
+    return typeof payload?.model === "string" ? payload.model.replace(/^freecode\//, "") : ""
+  } catch {
+    return ""
+  }
 }
 
 function desktopSystemText(value) {
@@ -1102,8 +1151,16 @@ function shapeDesktopRequestBody(payload) {
 
   const choiceIsNone =
     clientChoice === "none" || (clientChoice && typeof clientChoice === "object" && clientChoice.type === "none")
+  const modelId = typeof payload.model === "string" ? payload.model.replace(/^freecode\//, "") : ""
   if (!hadTools || choiceIsNone) {
-    payload.tool_choice = { type: "none" }
+    // Muse Ember's gateway rejects the placeholder tool when it is locked
+    // with tool_choice "none"; leaving the choice unset keeps the request
+    // shaped for the desktop gate while still allowing a reply.
+    if (modelId === "muse-ember" && !hadTools && clientChoice === undefined) {
+      delete payload.tool_choice
+    } else {
+      payload.tool_choice = { type: "none" }
+    }
   } else if (clientChoice === "required" || clientChoice === "any") {
     payload.tool_choice = { type: "any" }
   } else if (clientChoice === "auto") {
@@ -1272,18 +1329,28 @@ function retryable(response) {
 }
 
 async function retryDelay(response, attempt) {
-  const advised = Number(response.headers.get("retry-after"))
-  if (Number.isFinite(advised) && advised > 0) return Math.min(advised * 1000, MAX_BACKOFF_MS)
+  const advised = retryAfterMs(response.headers.get("retry-after"))
+  if (advised !== undefined) return advised
   // The service can put its hint in the body: {"retry_after_seconds": n}.
   try {
     const body = await response.clone().json()
     const hinted = Number(body?.retry_after_seconds ?? body?.error?.retry_after_seconds)
-    if (Number.isFinite(hinted) && hinted > 0) return Math.min(hinted * 1000, MAX_BACKOFF_MS)
+    if (Number.isFinite(hinted) && hinted > 0) return Math.min(hinted * 1000, MAX_RETRY_AFTER_MS)
   } catch {
     /* no body to read */
   }
   // The desktop's own pause between a failed turn renewal and the next try.
   return Math.min(2_500 + Math.random() * 3_500 + attempt * 1_500, MAX_BACKOFF_MS)
+}
+
+function retryAfterMs(value) {
+  if (!value) return undefined
+  const seconds = Number(value)
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS)
+  const date = Date.parse(value)
+  if (!Number.isFinite(date)) return undefined
+  const wait = date - Date.now()
+  return wait > 0 ? Math.min(wait, MAX_RETRY_AFTER_MS) : undefined
 }
 
 async function discard(response) {
@@ -1305,6 +1372,32 @@ function clientHeaders(profile) {
     [headers.deviceLabel]: device?.deviceLabel ?? deviceLabel(profile),
     [headers.timezone]: device?.timezone ?? timeZone(),
     [headers.installation]: installationId(profile),
+  }
+}
+
+// Turn a Request into a reusable url + init before any retry. Reading the body
+// once here keeps it available for 429/5xx/401 retries, and Request.headers is
+// merged so caller headers are not lost when only a Request is passed.
+async function normalizeFetchInput(request, init) {
+  if (!(request instanceof Request)) return { request, init }
+  const method = init?.method ?? request.method
+  const headers = new Headers(request.headers)
+  if (init?.headers) {
+    new Headers(init.headers).forEach((value, key) => headers.set(key, value))
+  }
+  let body = init?.body
+  if (body === undefined && !["GET", "HEAD"].includes(String(method).toUpperCase())) {
+    body = await request.text()
+  }
+  return {
+    request: request.url,
+    init: {
+      ...init,
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      signal: init?.signal ?? request.signal,
+    },
   }
 }
 
@@ -1446,16 +1539,22 @@ function createSlots(limit) {
   let active = 0
   const waiting = []
   const next = () => {
-    if (active >= limit || waiting.length === 0) return
-    active += 1
-    const resolve = waiting.shift()
-    resolve(() => {
-      active -= 1
-      next()
-    })
+    while (active < limit && waiting.length > 0) {
+      const entry = waiting.shift()
+      entry.cleanup?.()
+      if (entry.signal?.aborted) continue
+      active += 1
+      entry.resolve(() => {
+        active -= 1
+        next()
+      })
+    }
   }
   return {
-    acquire() {
+    acquire(signal) {
+      if (signal?.aborted) {
+        return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+      }
       if (active < limit) {
         active += 1
         return Promise.resolve(() => {
@@ -1463,8 +1562,16 @@ function createSlots(limit) {
           next()
         })
       }
-      return new Promise((resolve) => {
-        waiting.push(resolve)
+      return new Promise((resolve, reject) => {
+        const entry = { resolve, reject, signal }
+        const onAbort = () => {
+          const index = waiting.indexOf(entry)
+          if (index >= 0) waiting.splice(index, 1)
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+        }
+        entry.cleanup = () => signal?.removeEventListener("abort", onAbort)
+        signal?.addEventListener("abort", onAbort, { once: true })
+        waiting.push(entry)
       })
     },
     get active() {
@@ -1500,6 +1607,12 @@ function pluginStateDir() {
 }
 
 const importedDeviceCache = new Map()
+
+function headerSafe(value, max = 256) {
+  return typeof value === "string" && value.length > 0 && value.length <= max && /^[\x20-\x7E]+$/.test(value)
+    ? value
+    : undefined
+}
 
 function validMachineIdentity(value, { requireOsMachine = false } = {}) {
   if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) return false
@@ -1543,9 +1656,9 @@ function importedDevice(profile) {
         machineIdentity: raw.machineIdentity,
         installationId: raw.installationId,
         platform: ["win32", "darwin", "linux"].includes(raw.platform) ? raw.platform : undefined,
-        arch: typeof raw.arch === "string" && raw.arch ? raw.arch : undefined,
-        deviceLabel: typeof raw.deviceLabel === "string" && raw.deviceLabel ? raw.deviceLabel : undefined,
-        timezone: typeof raw.timezone === "string" && raw.timezone ? raw.timezone : undefined,
+        arch: headerSafe(raw.arch, 64),
+        deviceLabel: headerSafe(raw.deviceLabel, 128),
+        timezone: headerSafe(raw.timezone, 64),
       }
     }
   } catch {
@@ -1767,6 +1880,11 @@ function machineIdentity(profile) {
     ) {
       cachedIdentity = saved.identity
       cachedIdentitySalt = salt
+      try {
+        chmodSync(stateFile, 0o600)
+      } catch {
+        /* best effort on filesystems without POSIX modes */
+      }
       return cachedIdentity
     }
   } catch {
@@ -1776,7 +1894,7 @@ function machineIdentity(profile) {
   cachedIdentity = built.identity
   try {
     mkdirSync(stateDir, { recursive: true })
-    writeFileSync(
+    writePrivateStateFile(
       stateFile,
       JSON.stringify({
         format: 2,
@@ -1784,10 +1902,14 @@ function machineIdentity(profile) {
         identity: cachedIdentity,
         ...(built.syntheticMachineId ? { machineId: built.syntheticMachineId } : {}),
       }),
-      { mode: 0o600 },
     )
-  } catch {
-    /* read-only home: identity still stays stable within this process */
+  } catch (error) {
+    // Read-only home: identity still stays stable within this process, but a
+    // generated machine id would change on the next start unless it persists.
+    if (!warnedIdentityPersist) {
+      warnedIdentityPersist = true
+      console.warn(`[${PROVIDER}] could not persist the device identity: ${messageOf(error)}`)
+    }
   }
   cachedIdentitySalt = salt
   return cachedIdentity
@@ -1830,6 +1952,25 @@ function buildMachineIdentity(profile, rawSnapshot, savedMachineId) {
     "utf8",
   ).toString("base64url")
   return { identity, syntheticMachineId }
+}
+
+let warnedIdentityPersist = false
+
+function writePrivateStateFile(file, text) {
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+  try {
+    writeFileSync(temp, text, { mode: 0o600 })
+    chmodSync(temp, 0o600)
+    renameSync(temp, file)
+    chmodSync(file, 0o600)
+  } catch (error) {
+    try {
+      unlinkSync(temp)
+    } catch {
+      /* nothing to clean up */
+    }
+    throw error
+  }
 }
 
 function hardwareSnapshot() {
@@ -2206,6 +2347,25 @@ function combineSignals(...signals) {
   if (valid.length === 0) return undefined
   if (valid.length === 1) return valid[0]
   return AbortSignal.any(valid)
+}
+
+function withAbort(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(error)
+      },
+    )
+  })
 }
 
 function nonceOf(url, privateJwk, nonces) {

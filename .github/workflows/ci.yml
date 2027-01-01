@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm test
+      - name: Test packed tarball
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          npm pack --pack-destination "$tmp"
+          tar -xzf "$tmp"/magpie-desktop-auth-*.tgz -C "$tmp"
+          cd "$tmp/package"
+          npm test

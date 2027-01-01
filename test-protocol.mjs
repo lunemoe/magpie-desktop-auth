@@ -7,9 +7,23 @@
 // and prompt cancellation while a 429 backoff is pending.
 
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
-import { DesktopAuthPlugin } from "./index.mjs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { testProfile } from "./test-profile.mjs"
+
+const testStateDir = mkdtempSync(join(tmpdir(), "desktop-auth-protocol-test-state-"))
+process.env.MAGPIE_DESKTOP_AUTH_STATE_DIR = testStateDir
+process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE = join(testStateDir, "desktop-device.json")
+process.on("exit", () => {
+  try {
+    rmSync(testStateDir, { recursive: true, force: true })
+  } catch {
+    /* best effort */
+  }
+})
+const { DesktopAuthPlugin } = await import("./index.mjs")
 
 let failures = 0
 async function check(name, fn) {
@@ -54,6 +68,7 @@ const state = {
   inner429Sent: false,
   first429Sent: false,
   peer429Count: 0,
+  requestRetryAttempts: 0,
   tokenFailure: "",
   tokenStatus: 400,
   deviceRegistered: false,
@@ -63,6 +78,7 @@ const state = {
   lastTurn: undefined,
   lastMethod: undefined,
   lastRequestBody: undefined,
+  lastCustomHeader: undefined,
 }
 let profile
 
@@ -112,6 +128,7 @@ const server = createServer(async (req, res) => {
   state.lastTurn = req.headers[profile.headers.accountTurn]
   state.lastMethod = req.method
   state.lastRequestBody = body
+  state.lastCustomHeader = req.headers["x-custom-test"]
 
   if (state.scenario === "device-verify" && !state.deviceRegistered) {
     const head = statusLine(403, [["content-type", "application/json"]])
@@ -202,6 +219,16 @@ const server = createServer(async (req, res) => {
       429,
       { type: "error", error: { message: "All runs are busy." } },
       { "retry-after": "10" },
+    )
+  }
+
+  if (state.scenario === "request-retry" && state.requestRetryAttempts < 1) {
+    state.requestRetryAttempts += 1
+    return json(
+      res,
+      429,
+      { type: "error", error: { message: "retry this request" } },
+      { "retry-after": "0.05" },
     )
   }
 
@@ -358,6 +385,37 @@ await check("a retried response still holds a per-account slot while streaming",
   await (await heldPlain).body.cancel()
 })
 
+await check("cancelling a queued request removes it from the slot queue", async () => {
+  state.scenario = "slot-held"
+  state.retry429Sent = true
+  state.slotHits = []
+  const sendToken = async (token, signal) => {
+    const slotLoader = await plugin.auth.loader(async () => ({ ...peerAccount, access: token }))
+    return slotLoader.fetch(`${slotLoader.baseURL}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "free", max_tokens: 8, messages: [] }),
+      ...(signal ? { signal } : {}),
+    })
+  }
+  const heldA = sendToken("slot_a")
+  const heldB = sendToken("slot_b")
+  await waitFor(
+    () => state.slotHits.includes("DPoP slot_a") && state.slotHits.includes("DPoP slot_b"),
+    "both slots are held",
+  )
+  const controller = new AbortController()
+  const started = Date.now()
+  const queued = sendToken("slot_cancel", controller.signal)
+  setTimeout(() => controller.abort(new Error("queued request cancelled")), 30)
+  await assert.rejects(queued, /queued request cancelled/)
+  assert.ok(Date.now() - started < 500, "queued cancellation returned promptly")
+  await (await heldA).body.cancel()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(state.slotHits.includes("DPoP slot_cancel"), false, "the cancelled request never reached the server")
+  await (await heldB).body.cancel()
+})
+
 await check("a Request object input keeps its method and body", async () => {
   state.scenario = "envelope"
   const request = new Request(`${loader.baseURL}/messages`, {
@@ -369,6 +427,23 @@ await check("a Request object input keeps its method and body", async () => {
   assert.equal(response.status, 200)
   assert.equal((await response.json()).id, "msg_envelope")
   assert.equal(state.lastMethod, "POST")
+  assert.match(state.lastRequestBody, /"model":"free"/)
+})
+
+await check("a Request object keeps its headers and body across a retry", async () => {
+  state.scenario = "request-retry"
+  state.requestRetryAttempts = 0
+  state.lastCustomHeader = undefined
+  const request = new Request(`${loader.baseURL}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-custom-test": "yes" },
+    body: JSON.stringify({ model: "free", max_tokens: 8, messages: [] }),
+  })
+  const response = await loader.fetch(request)
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).id, "msg_envelope")
+  assert.equal(state.requestRetryAttempts, 1, "the Request body was sent again after the 429")
+  assert.equal(state.lastCustomHeader, "yes", "the Request headers survived the retry")
   assert.match(state.lastRequestBody, /"model":"free"/)
 })
 

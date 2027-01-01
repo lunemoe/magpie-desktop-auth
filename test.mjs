@@ -12,8 +12,19 @@ import { createServer } from "node:http"
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { DesktopAuthPlugin, _internal } from "./index.mjs"
 import { testProfile } from "./test-profile.mjs"
+
+const testStateDir = mkdtempSync(join(tmpdir(), "desktop-auth-test-state-"))
+process.env.MAGPIE_DESKTOP_AUTH_STATE_DIR = testStateDir
+process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE = join(testStateDir, "desktop-device.json")
+process.on("exit", () => {
+  try {
+    rmSync(testStateDir, { recursive: true, force: true })
+  } catch {
+    /* best effort */
+  }
+})
+const { DesktopAuthPlugin, _internal } = await import("./index.mjs")
 
 let failures = 0
 async function check(name, fn) {
@@ -43,6 +54,7 @@ const state = {
   omitIdToken: false,
   deviceDpop: undefined,
   invalidGrantOnce: false,
+  tokenPollFailures: 0,
   serverSkewMs: -10_000,
   requireServerClock: true,
   serverTimeSyncs: 0,
@@ -114,6 +126,10 @@ const server = createServer((req, res) => {
       if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
         state.polled += 1
         if (state.polled === 1) return json(res, 400, { error: "authorization_pending" })
+        if (state.tokenPollFailures > 0) {
+          state.tokenPollFailures -= 1
+          return json(res, 503, { error: "temporarily_unavailable" })
+        }
         if (state.invalidGrantOnce) {
           state.invalidGrantOnce = false
           return json(res, 400, { error: "invalid_grant" })
@@ -345,6 +361,12 @@ await check("inference bodies include the desktop identity system and gravity_in
   assert.match(bare.system, /^You are Freecode/)
   assert.deepEqual(bare.tools.map((t) => t.name), ["gravity_index"])
   assert.deepEqual(bare.tool_choice, { type: "none" })
+
+  const muse = { model: "muse-ember", messages: [{ role: "user", content: "hi" }] }
+  assert.equal(_internal.shapeDesktopRequestBody(muse), true)
+  assert.match(muse.system, /^You are Freecode/)
+  assert.deepEqual(muse.tools.map((t) => t.name), ["gravity_index"])
+  assert.equal(muse.tool_choice, undefined, "Muse without caller tools keeps its tool choice unset")
 
   const withTools = {
     system: [{ type: "text", text: "Be concise." }, { type: "text", text: "Use tools." }],
@@ -626,6 +648,39 @@ await check("an exported desktop device bundle overrides identity and headers", 
   }
 })
 
+await check("a desktop device bundle without os_machine is ignored", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "desktop-device-invalid-"))
+  const file = join(dir, "desktop-device.json")
+  const identity = Buffer.from(
+    JSON.stringify({ v: 1, f: "A".repeat(43), q: "strong", c: {} }),
+    "utf8",
+  ).toString("base64url")
+  writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      platform: "win32",
+      arch: "x64",
+      deviceLabel: "Free Code on Windows",
+      timezone: "Asia/Shanghai",
+      installationId: `ai_${"b".repeat(64)}`,
+      machineIdentity: identity,
+    }),
+  )
+  const previous = process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE
+  process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE = file
+  try {
+    const bundle = _internal.deviceBundle(profile)
+    assert.notEqual(bundle.machineIdentity, identity)
+    const decoded = JSON.parse(Buffer.from(bundle.machineIdentity, "base64url").toString())
+    assert.match(decoded.c.os_machine, /^[A-Za-z0-9_-]{43}$/)
+  } finally {
+    if (previous === undefined) delete process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE
+    else process.env.MAGPIE_DESKTOP_AUTH_DEVICE_FILE = previous
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 await check("sign-in identifies the account when the token response has no id_token", async () => {
   state.omitIdToken = true
   state.polled = 0
@@ -636,6 +691,15 @@ await check("sign-in identifies the account when the token response has no id_to
   assert.equal(result.accountId, "user_from_session")
   assert.equal(result.email, "session@example.com")
   assert.equal(state.lastAuth, `DPoP ${result.access}`)
+})
+
+await check("a transient token poll failure does not end sign-in", async () => {
+  state.tokenPollFailures = 1
+  state.polled = 0
+  const started = await plugin.auth.methods[0].authorize()
+  const result = await started.callback(undefined, {})
+  assert.equal(result.type, "success")
+  assert.equal(state.tokenPollFailures, 0)
 })
 
 await check("a rejected browser approval explains the real cause", async () => {

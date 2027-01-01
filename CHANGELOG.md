@@ -1,8 +1,23 @@
 # CHANGELOG
 
+## 0.8.0
+
+- 修复 Muse Ember 无工具请求返回 `503 model_gateway_unavailable`：插件不再对 `muse-ember` 强制 `tool_choice: {type:"none"}`，保留桌面门禁要求的系统身份句与占位工具，同时允许模型正常回复。真实账号实测 `muse-ember` 与 `free` 均返回 200。
+- 修复 `Request` 输入：在进入重试循环前一次性读取并缓存 body，合并 `Request.headers` 与 `init.headers`，429/5xx/401 重试不再出现 “Body has already been read” 或丢失 `content-type` 等请求头。
+- 共享时钟同步与刷新不再绑定第一个调用方的取消信号；一个调用方取消不会连带其他等待同一刷新令牌的请求失败，已轮换的令牌仍会保存。
+- 本地并发槽位排队支持 `AbortSignal`：取消排队请求会立即将其移出队列，不再等待前序长流结束。
+- 设备码登录轮询遇到一次瞬时网络错误、429 或 5xx 会继续轮询到截止时间，不再直接结束登录。
+- 尊重服务端 `Retry-After`（秒数或 HTTP 日期）最长 120 秒，避免 37/41 秒限流下 20 秒过早重试；随机退避仍封顶 20 秒。
+- 身份文件改为同目录临时文件 + 原子重命名，并尽力收紧为 `600`；持久化失败会输出一次警告。导出脚本隔离计算用状态目录，避免复用旧身份，输出与安装文件权限为 `600`、目录 `700`，并校验未知选项与运行时启动错误。
+- 调试日志只保留布尔状态、状态码与请求 ID，不再输出令牌前缀、长度、会话标识或响应体。
+- 导入的设备身份包会校验请求头安全字符；模型 ID 按桌面端规则校验；登录错误映射补充 `client_update_required` 与 `device_revoked`，并避免原型键误命中。
+- 三个测试入口都在导入插件前把状态目录指向临时目录，不再污染真实用户配置；新增 Request 重试、排队取消、共享续期取消、Muse 无工具请求体、缺失 `os_machine` 身份包等回归测试。
+- Node 版本声明提升为 `>=20.3.0`；新增 GitHub Actions CI（Node 20/22/24，全量测试 + 打包产物测试）；补齐 `repository`、`homepage`、`bugs` 元数据。
+- 文档更新：无桌面环境登录命令、环境变量、Docker 设备包路径与权限、模型目录回退说明，并移除 README 中的品牌化技术头。
+
 ## 0.7.5
 
-- 修复模型列表只显示 `free` 的问题：读取实时 `funded-models` 时现在会像官方桌面端一样携带 `x-freecode-ember-fallback-v1: 1`。同一账号不带该头只返回 `free`，带上后返回 `free`（DeepSeek 4.1 Flash）与 `muse-ember`（Muse Ember 1.1），并把 `defaultModel` 设为 `muse-ember`。
+- 修复模型列表只显示 `free` 的问题：读取实时 `funded-models` 时现在会像官方桌面端一样携带 Ember fallback 请求头。同一账号不带该头只返回 `free`，带上后返回 `free`（DeepSeek 4.1 Flash）与 `muse-ember`（Muse Ember 1.1），并把 `defaultModel` 设为 `muse-ember`。
 - 新增回归测试，确认实时模型目录请求携带桌面端的 Ember fallback 头。
 - 真实账号验证：插件模型列表返回 `free` 与 `muse-ember`，`free` 推理返回 200。
 
@@ -28,7 +43,7 @@
 
 - 登录链路补齐设备身份：`requestDeviceCode`、`waitForGrant`（轮询令牌）与 `exchangeRefresh` 现在都携带 `x-freecode-machine-identity`（此前只有安装号），与官方桌面端登录请求一致；真实服务已验证携带机器身份的 device-code 申请正常通过。
 - 登录成功后始终调用一次 `get-session`（即使 id_token 已带账号信息），用同一设备身份完成设备登记，不再只在缺少账号信息时才请求。
-- 明确设备校验规则：服务端校验 `x-freecode-machine-identity` 中 `c.os_machine` 是否等于该账号在官方桌面端登记过的设备标识哈希。纯浏览器登录在已登记机器上可直接通过；若账号从未在桌面端登录过，仍需在任意一台桌面端登录一次，再用 `export-desktop-device.mjs` 把设备身份包复制到其他主机（如 us-03），无需在目标主机安装桌面端。
+- 明确设备校验规则：服务端校验 `x-freecode-machine-identity` 中 `c.os_machine` 是否等于该账号在官方桌面端登记过的设备标识哈希。纯浏览器登录在已登记机器上可直接通过；若账号从未在桌面端登录过，仍需在任意一台桌面端登录一次，再用 `export-desktop-device.mjs` 把设备身份包复制到其他主机（如 us-03），无需在目标主机安装桌面端。（0.7.3 已更正：该结论错误，纯浏览器登录即可登记新设备。）
 
 ## 0.7.0
 
