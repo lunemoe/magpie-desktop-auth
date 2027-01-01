@@ -611,7 +611,7 @@ function authErrorMessage(profile, response, body) {
     SIGN_IN_REQUIRED:
       `这个登录还没有对应的 ${name} 账号。请先打开 ${help} 完成注册和首次设置，再重新登录。`,
     device_verification_required:
-      `${name} 无法验证这台设备。请先确认插件已更新到最新版本，然后重新运行 magpie plugin logout desktop-auth 与 magpie plugin login desktop-auth，让新令牌在登录时绑定当前设备身份；如果仍失败，请把已登录官方桌面端导出的 desktop-device.json 放到插件配置目录后重试。`,
+      `${name} 无法验证这台设备。请先确认插件已更新到 0.7.1 或更高版本，然后重新运行 magpie plugin logout desktop-auth 与 magpie plugin login desktop-auth，让新令牌在登录时绑定当前设备身份（无需安装官方桌面端）；如果仍失败，可把 desktop-device.json 放到插件配置目录后重试。`,
     account_blocked:
       `这个 ${name} 账号当前被限制使用，请联系服务提供方支持；插件无法绕过账号限制。`,
     vpn_blocked:
